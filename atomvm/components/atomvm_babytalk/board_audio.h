@@ -6,9 +6,11 @@
 //
 // The contract: 16 kHz mono signed 16-bit capture; mono playback at any rate the board can
 // do (8..48 kHz). The mic and the speaker may share one I2S port, so the NIFs never overlap
-// them: rx_start .. rx_stop and play take turns. All calls come from one FreeRTOS task
-// (BabyTalk's audio task), so implementations need not be thread-safe -- but if the board's
-// I2C bus is shared with other drivers, use that bus's handle rather than creating one.
+// them: rx_start .. rx_stop and play take turns. The audio functions come from one FreeRTOS
+// task (BabyTalk's audio task), while board_audio_pin_set may be called concurrently from
+// Erlang scheduler threads (board_audio.c serializes I2C bus and expander access internally).
+// If the board's I2C bus is shared with other drivers, use that bus's handle rather than
+// creating one.
 #pragma once
 
 #include <stdint.h>
@@ -32,6 +34,15 @@ void board_audio_rx_stop(void);                      // frees the port
 int board_audio_play(const int16_t *mono, int n, int rate, int volume);
 // DMA underruns during the last play (each one a short gap of silence).
 int board_audio_underruns(void);
+
+// Drive one pin (0..7, level 0/1) of a PI4IOE5V6408 IO expander, independently of the audio
+// configuration -- for a board part that is a switched expander pin, not an amp or a rail.
+// Brings the I2C bus up if the audio board hasn't (the first caller's pins win, and a later
+// board bring-up then shares that bus). 0, else -1 (I2C bus/device failure), -2 (nothing
+// answered) or -4 (invalid argument: port, pins, speed, address, pin or level).
+// Board-independent: present in a CONFIG_BABYTALK_BOARD_CUSTOM build too, where a custom
+// board_audio.c may call it (or share the I2C bus it brings up).
+int board_audio_pin_set(int i2c_port, int sda, int scl, int hz, uint8_t addr, int pin, int level);
 
 #ifdef __cplusplus
 }

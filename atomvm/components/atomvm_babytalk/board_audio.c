@@ -3,7 +3,8 @@
 //   ES7210   4-channel mic ADC                            I2C + I2S in
 //   ES8311   mono codec: DAC for the speaker, and/or ADC for a mic
 //   a speaker amp enable (NS4150B and the like) on a GPIO or an IO expander (CH32V003,
-//   PCA9555/TCA9555/XL9555), and optionally an audio power rail switched the same way
+//   PCA9555/TCA9555/XL9555, PI4IOE5V6408), and optionally an audio power rail switched the
+//   same way
 // Presets: the Waveshare ESP32-S3-CAM (ES7210 mics, ES8311 speaker, a CH32V003 switches the
 // rail and the amp; docs/BOARD_WAVESHARE_S3_CAM.md), the Waveshare ESP32-P4-WIFI6 (one
 // ES8311 for mic and speaker, amp on GPIO 53; docs/BOARD_WAVESHARE_P4_WIFI6.md) and the
@@ -18,8 +19,11 @@
 // (github.com/espressif/esp-bsp, components/es7210, es8311) and esp_codec_dev's es8311 (open +
 // start in BOTH mode), Copyright Espressif Systems (Shanghai) CO LTD, Apache-2.0
 // (licenses/Apache-2.0.txt); rewritten in C for one fixed configuration each.
+//
+// The I2C bus and the IO expanders (the top of the file) are board-independent: a
+// custom-board build (CONFIG_BABYTALK_BOARD_CUSTOM, an audio driver of its own) compiles
+// them too, and board_audio_pin_set drives a pin the same there.
 #include <sdkconfig.h>
-#ifndef CONFIG_BABYTALK_BOARD_CUSTOM
 
 #include "board_audio.h"
 #include "board_audio_config.h"
@@ -32,12 +36,146 @@
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #define TAG "board_audio"
 
 #define MIC_RATE 16000
 #define WARMUP_FRAMES (MIC_RATE / 5)  // 200 ms
+
+// ------------------------------------------------------------------------------ I2C
+// One bus, shared by the audio board (audio_task) and any expander an app drives from a
+// scheduler thread (board_audio_pin_set). i2c_lock serializes bus setup/teardown, s_dev[],
+// the write-only CH32V003 shadow, and multi-register read-modify-write sequences. The
+// mutex is created once at startup (a constructor, before the scheduler runs), since
+// creating one from inside a critical section is against ESP-IDF's rules.
+static StaticSemaphore_t s_i2c_buf;
+static SemaphoreHandle_t s_i2c_lock;
+
+static void __attribute__((constructor)) i2c_lock_init(void)
+{
+    s_i2c_lock = xSemaphoreCreateMutexStatic(&s_i2c_buf);
+}
+
+static void i2c_lock(void) { xSemaphoreTake(s_i2c_lock, portMAX_DELAY); }
+static void i2c_unlock(void) { xSemaphoreGive(s_i2c_lock); }
+
+static i2c_master_bus_handle_t s_bus;
+static bool s_own_bus;  // we created it (else someone else's, shared: never deleted)
+static int s_port = -1, s_sda = -1, s_scl = -1;
+static int32_t s_hz = 100000;  // the bus's clock, for every device added to it
+static struct {
+    uint8_t addr;
+    i2c_master_dev_handle_t h;
+} s_dev[8];
+static int s_ndev;
+
+static bool pin_ok(int p, bool out) { return out ? GPIO_IS_VALID_OUTPUT_GPIO(p) : GPIO_IS_VALID_GPIO(p); }
+static bool addr_ok(int a) { return a >= 0x08 && a <= 0x77; }
+
+// The bus, once. Whoever asks first sets its pins: the audio board at bring-up, or a board's
+// own expander pin (board_audio_pin_set) ahead of it. An I2C port something else already
+// opened (a camera's SCCB, a display, the app) is shared instead.
+static int bus_up(int port, int sda, int scl, int hz)
+{
+    if (s_bus) {
+        if (port != s_port || (s_own_bus && (sda != s_sda || scl != s_scl)) || hz != s_hz) {
+            ESP_LOGW(TAG,
+                     "I2C bus already open on port %d (SDA %d, SCL %d, %d Hz); ignoring request for port %d (SDA %d, SCL %d, %d Hz)",
+                     s_port, s_sda, s_scl, (int) s_hz, port, sda, scl, hz);
+        }
+        return 0;
+    }
+    if (i2c_master_get_bus_handle(port, &s_bus) == ESP_OK) {
+        s_own_bus = false;
+        s_port = port;
+        s_hz = hz;
+        return 0;
+    }
+    const i2c_master_bus_config_t bc = {
+        .i2c_port = port, .sda_io_num = sda, .scl_io_num = scl,
+        .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
+        .flags = {.enable_internal_pullup = true},
+    };
+    if (i2c_new_master_bus(&bc, &s_bus) != ESP_OK) {
+        s_bus = NULL;
+        return -1;
+    }
+    s_own_bus = true;
+    s_port = port;
+    s_sda = sda;
+    s_scl = scl;
+    s_hz = hz;
+    return 0;
+}
+
+static i2c_master_dev_handle_t dev(uint8_t addr)
+{
+    if (!s_bus) return NULL;
+    for (int i = 0; i < s_ndev; i++)
+        if (s_dev[i].addr == addr) return s_dev[i].h;
+    if (s_ndev == 8) return NULL;
+    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr,
+                              .scl_speed_hz = (uint32_t) s_hz};
+    i2c_master_dev_handle_t h;
+    if (i2c_master_bus_add_device(s_bus, &dc, &h) != ESP_OK) return NULL;
+    s_dev[s_ndev].addr = addr;
+    s_dev[s_ndev++].h = h;
+    return h;
+}
+
+static int wr(i2c_master_dev_handle_t d, uint8_t reg, uint8_t val)
+{
+    uint8_t b[2] = {reg, val};
+    return d && i2c_master_transmit(d, b, 2, 100) == ESP_OK ? 0 : -1;
+}
+
+static int rd(i2c_master_dev_handle_t d, uint8_t reg, uint8_t *val)
+{
+    return d && i2c_master_transmit_receive(d, &reg, 1, val, 1, 100) == ESP_OK ? 0 : -1;
+}
+
+// ------------------------------------------------------------------------------ switches
+// The PI4IOE5V6408's direction (0x03, 1 = output), output (0x05) and output Hi-Z (0x07,
+// 1 = high-Z) registers are all read/write. Read-modify-write only the requested pin's bits so
+// every other pin keeps its direction, Hi-Z state and level -- including pins set by another
+// driver or before a warm reboot (the M5Stack Tab5's expander at 0x43 also holds LCD, touch
+// and camera resets; 0x44 switches the USB rail, charge enable and power-off pulse). Any of
+// the eight pins can be driven: an amp, a rail, or a co-processor's (board_audio_pin_set).
+static int pi_set(uint8_t addr, int pin, bool level)
+{
+    if (pin < 0 || pin > 7) return -1;
+    i2c_master_dev_handle_t d = dev(addr);
+    if (!d) return -1;
+    const uint8_t bit = (uint8_t) (1 << pin);
+    uint8_t out, hiz, dir;
+    if (rd(d, 0x05, &out) || rd(d, 0x07, &hiz) || rd(d, 0x03, &dir)) return -1;
+    out = level ? (uint8_t) (out | bit) : (uint8_t) (out & (uint8_t) ~bit);
+    // Write the output latch before clearing Hi-Z / setting direction: no glitch on transition
+    if (wr(d, 0x05, out)) return -1;
+    if ((hiz & bit) && wr(d, 0x07, (uint8_t) (hiz & (uint8_t) ~bit))) return -1;
+    if (!(dir & bit) && wr(d, 0x03, (uint8_t) (dir | bit))) return -1;
+    return 0;
+}
+
+// Drive one pin of a PI4IOE5V6408 without an audio configuration of it: any of the eight pins,
+// on any expander the bus carries. Brings the I2C bus up if the audio board hasn't (the first
+// caller's pins win). 0, else -1 (bus/device failure), -2 (nothing answered) or -4 (bad arg).
+int board_audio_pin_set(int i2c_port, int sda, int scl, int hz, uint8_t addr, int pin, int level)
+{
+    if (i2c_port < 0 || i2c_port >= SOC_I2C_NUM) return -4;
+    if (!pin_ok(sda, true) || !pin_ok(scl, true)) return -4;
+    if (hz < 10000 || hz > 1000000) return -4;
+    if (!addr_ok(addr) || pin < 0 || pin > 7 || (level != 0 && level != 1)) return -4;
+    i2c_lock();
+    int r = -1;
+    if (!bus_up(i2c_port, sda, scl, hz) && dev(addr)) r = pi_set(addr, pin, level != 0) ? -2 : 0;
+    i2c_unlock();
+    return r;
+}
+
+#ifndef CONFIG_BABYTALK_BOARD_CUSTOM
 
 // ------------------------------------------------------------------------------ presets
 #define WAVESHARE_S3_CAM {                                                          \
@@ -78,9 +216,8 @@ static board_audio_config_t s_cfg = WAVESHARE_S3_CAM;
 const board_audio_config_t *board_audio_config(void) { return &s_cfg; }
 
 // ------------------------------------------------------------------------------ checking
-static bool pin_ok(int p, bool out) { return out ? GPIO_IS_VALID_OUTPUT_GPIO(p) : GPIO_IS_VALID_GPIO(p); }
+// The audio configuration's (the expander checks are up with the expanders)
 static bool pin_opt(int p, bool out) { return p == -1 || pin_ok(p, out); }
-static bool addr_ok(int a) { return a >= 0x08 && a <= 0x77; }
 
 static bool ctl_ok(const board_audio_ctl_t *c)
 {
@@ -89,6 +226,7 @@ static bool ctl_ok(const board_audio_ctl_t *c)
     case BA_CTL_GPIO: return pin_ok(c->pin, true);
     case BA_CTL_CH32V003: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
     case BA_CTL_PCA9555: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 16;
+    case BA_CTL_PI4IOE5V6408: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
     default: return false;
     }
 }
@@ -116,42 +254,6 @@ int board_audio_check(const board_audio_config_t *c)
     if (!ctl_ok(&c->amp)) return 17;
     if (!ctl_ok(&c->power)) return 21;
     return 0;
-}
-
-// ------------------------------------------------------------------------------ I2C
-static i2c_master_bus_handle_t s_bus;
-static bool s_own_bus;  // we created it (else someone else's, shared: never deleted)
-static struct {
-    uint8_t addr;
-    i2c_master_dev_handle_t h;
-} s_dev[4];
-static int s_ndev;
-static int s_ready;
-static i2s_chan_handle_t s_rx;
-
-static i2c_master_dev_handle_t dev(uint8_t addr)
-{
-    for (int i = 0; i < s_ndev; i++)
-        if (s_dev[i].addr == addr) return s_dev[i].h;
-    if (s_ndev == 4) return NULL;
-    i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr,
-                              .scl_speed_hz = (uint32_t) s_cfg.i2c_hz};
-    i2c_master_dev_handle_t h;
-    if (i2c_master_bus_add_device(s_bus, &dc, &h) != ESP_OK) return NULL;
-    s_dev[s_ndev].addr = addr;
-    s_dev[s_ndev++].h = h;
-    return h;
-}
-
-static int wr(i2c_master_dev_handle_t d, uint8_t reg, uint8_t val)
-{
-    uint8_t b[2] = {reg, val};
-    return d && i2c_master_transmit(d, b, 2, 100) == ESP_OK ? 0 : -1;
-}
-
-static int rd(i2c_master_dev_handle_t d, uint8_t reg, uint8_t *val)
-{
-    return d && i2c_master_transmit_receive(d, &reg, 1, val, 1, 100) == ESP_OK ? 0 : -1;
 }
 
 // ------------------------------------------------------------------------------ switches
@@ -203,6 +305,8 @@ static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
         if (setup && (rd(d, 0x06 + port, &v) || wr(d, 0x06 + port, v & ~bit))) return -1;
         return 0;
     }
+    case BA_CTL_PI4IOE5V6408:  // any of its eight pins (pi_set)
+        return pi_set(c->addr, c->pin, level);
     default:
         return 0;
     }
@@ -291,29 +395,12 @@ static int es8311_both_init(i2c_master_dev_handle_t d, int gain)
 // ------------------------------------------------------------------------------ bring-up
 // Negative on failure: -1 the I2C bus, -2 the power rail or amp switch, -3 the mic's codec,
 // -4 the speaker's codec
-int board_audio_init(int mic_gain)
+static int s_ready;              // board_audio_init has brought the board up
+static i2s_chan_handle_t s_rx;   // the capture channel, between rx_start and rx_stop
+
+static int init_locked(const board_audio_config_t *c, int mic_gain)
 {
-    if (s_ready) return 0;
-    const board_audio_config_t *c = &s_cfg;
-    if (mic_gain < 0) mic_gain = c->mic_gain;
-    if (!s_bus) {
-        // I2C may be up already (a camera's SCCB, a display, the app): share that bus
-        if (i2c_master_get_bus_handle(c->i2c_port, &s_bus) == ESP_OK) {
-            s_own_bus = false;
-        } else {
-            const i2c_master_bus_config_t bc = {
-                .i2c_port = c->i2c_port, .sda_io_num = c->sda, .scl_io_num = c->scl,
-                .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
-                .flags = {.enable_internal_pullup = true},
-            };
-            if (i2c_new_master_bus(&bc, &s_bus) != ESP_OK) {
-                s_bus = NULL;
-                return -1;
-            }
-            s_own_bus = true;
-        }
-    }
-    // the rail up and the amp off (the amp only once I2S is streaming: no turn-on pop)
+    if (bus_up(c->i2c_port, c->sda, c->scl, c->i2c_hz)) return -1;    // the rail up and the amp off (the amp only once I2S is streaming: no turn-on pop)
     const bool rail = c->power.kind != BA_CTL_NONE;
     if (rail && ctl_set(&c->power, true, true)) return -2;
     if (c->amp.kind != BA_CTL_NONE && ctl_set(&c->amp, false, true)) return -2;
@@ -327,6 +414,18 @@ int board_audio_init(int mic_gain)
         spk_done = c->spk == BA_CODEC_ES8311 && c->spk_addr == c->mic_addr;
     }
     if (c->spk == BA_CODEC_ES8311 && !spk_done && es8311_dac_init(dev(c->spk_addr))) return -4;
+    return 0;
+}
+
+int board_audio_init(int mic_gain)
+{
+    if (s_ready) return 0;
+    const board_audio_config_t *c = &s_cfg;
+    if (mic_gain < 0) mic_gain = c->mic_gain;
+    i2c_lock();
+    const int rc = init_locked(c, mic_gain);
+    i2c_unlock();
+    if (rc) return rc;
     s_ready = 1;
     ESP_LOGI(TAG, "audio up: I2C %d (SDA %d, SCL %d), I2S %d (MCLK %d, BCLK %d, WS %d, out %d, in %d)",
              c->i2c_port, c->sda, c->scl, c->i2s_port, c->mclk, c->bclk, c->ws, c->dout, c->din);
@@ -336,6 +435,7 @@ int board_audio_init(int mic_gain)
 void board_audio_configure(const board_audio_config_t *c)
 {
     board_audio_rx_stop();
+    i2c_lock();
     if (s_bus) {  // (only if we brought it up) amp and rail off, the pins and the bus given back
         if (s_cfg.amp.kind != BA_CTL_NONE) ctl_set(&s_cfg.amp, false, false);
         if (s_cfg.power.kind != BA_CTL_NONE) ctl_set(&s_cfg.power, false, false);
@@ -347,6 +447,11 @@ void board_audio_configure(const board_audio_config_t *c)
     memset(s_ch, 0, sizeof(s_ch));
     if (s_bus && s_own_bus) i2c_del_master_bus(s_bus);
     s_bus = NULL;
+    s_port = -1;
+    s_sda = -1;
+    s_scl = -1;
+    s_hz = 100000;
+    i2c_unlock();
     s_ready = 0;
     s_cfg = *c;
 }
@@ -443,7 +548,10 @@ int board_audio_play(const int16_t *mono, int n, int rate, int volume)
     if (!s_ready || s_rx) return -1;  // the port is capturing
     if (s_cfg.spk == BA_CODEC_NONE) return -8;
     volume = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
-    if (wr(dev(s_cfg.spk_addr), 0x32, volume ? (uint8_t) (volume * 256 / 100 - 1) : 0)) return -2;
+    i2c_lock();
+    const int vrc = wr(dev(s_cfg.spk_addr), 0x32, volume ? (uint8_t) (volume * 256 / 100 - 1) : 0);
+    i2c_unlock();
+    if (vrc) return -2;
     i2s_chan_handle_t tx;
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(s_cfg.i2s_port, I2S_ROLE_MASTER);
     cc.dma_frame_num = 480;
@@ -458,10 +566,18 @@ int board_audio_play(const int16_t *mono, int n, int rate, int volume)
     const bool amp = s_cfg.amp.kind != BA_CTL_NONE;
     if (!rc) {
         rc = tx_write(tx, NULL, rate / 20);                               // 50 ms of silence: clocks settle
-        if (!rc && amp) rc = ctl_set(&s_cfg.amp, true, false) ? -2 : 0;   // then the amp
+        if (!rc && amp) {
+            i2c_lock();
+            rc = ctl_set(&s_cfg.amp, true, false) ? -2 : 0;               // then the amp
+            i2c_unlock();
+        }
         if (!rc) rc = tx_write(tx, mono, n);
         if (!rc) rc = tx_write(tx, NULL, rate * 3 / 10);                  // drain the DMA ring before amp off
-        if (amp) ctl_set(&s_cfg.amp, false, false);
+        if (amp) {
+            i2c_lock();
+            ctl_set(&s_cfg.amp, false, false);
+            i2c_unlock();
+        }
         i2s_channel_disable(tx);
     }
     i2s_del_channel(tx);

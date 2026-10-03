@@ -2,8 +2,10 @@
 // which codec chips at which I2C addresses, and how the speaker amp and the audio power rail
 // are switched. One firmware per chip (ESP32-S3, ESP32-P4) then serves every board built
 // from these parts; an app picks a preset and/or overrides fields from Erlang
-// (babytalk:audio_config/1). Not present with CONFIG_BABYTALK_BOARD_CUSTOM, where another
-// component implements board_audio.h itself.
+// (babytalk:audio_config/1). None of this is configured with CONFIG_BABYTALK_BOARD_CUSTOM
+// (another component implements board_audio.h itself); the BA_CTL_* kinds here are still
+// what the board-independent expander functions (babytalk:io_pin_set/4, io_pin_get/2,
+// io_status/2) are encoded in.
 //
 // Nothing touches a pin until the first listen/play or an audio_config call: a firmware
 // whose default preset doesn't match the board is harmless until then.
@@ -17,10 +19,12 @@ extern "C" {
 
 enum { BA_CODEC_NONE = 0, BA_CODEC_ES7210 = 1, BA_CODEC_ES8311 = 2 };
 // How a switch (the amp enable, the audio rail) is driven:
-//   GPIO      a pin of the chip                                    pin
-//   CH32V003  Waveshare's CH32V003 IO expander (write-only latch)  addr, pin 0..7
-//   PCA9555   PCA9555 / TCA9555 / XL9555 16-bit IO expander        addr, pin 0..15
-enum { BA_CTL_NONE = 0, BA_CTL_GPIO = 1, BA_CTL_CH32V003 = 2, BA_CTL_PCA9555 = 3 };
+//   GPIO         a pin of the chip                                 pin
+//   CH32V003     Waveshare's CH32V003 IO expander (write-only latch)  addr, pin 0..7
+//   PCA9555      PCA9555 / TCA9555 / XL9555 16-bit IO expander     addr, pin 0..15
+//   PI4IOE5V6408 Diodes PI4IOE5V6408 8-bit IO expander             addr, pin 0..7
+enum { BA_CTL_NONE = 0, BA_CTL_GPIO = 1, BA_CTL_CH32V003 = 2, BA_CTL_PCA9555 = 3,
+       BA_CTL_PI4IOE5V6408 = 4 };
 
 typedef struct {
     int8_t kind;        // BA_CTL_*

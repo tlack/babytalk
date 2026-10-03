@@ -64,8 +64,10 @@ config BABYTALK_BOARD_LILYGO_T_LORA_PAGER
 config BABYTALK_BOARD_CUSTOM
     bool "Custom: another component implements board_audio.h"
     help
-        For audio chips the built-in driver doesn't know. board_audio.c compiles to nothing;
-        some other component in the firmware (your board's) must define every function in
-        board_audio.h, and babytalk:audio_config/1 returns {error, custom_board}. That
-        component can include board_audio.h by adding atomvm_babytalk to its REQUIRES.
+        For audio chips the built-in driver doesn't know. board_audio.c then compiles only its
+        board-independent part -- the I2C bus and the IO expanders, board_audio_pin_set/
+        pins_get/pin_get (babytalk:io_pin_set/4, io_pin_get/2, io_status/2) -- and some other
+        component in the firmware (your board's) must define every audio function in
+        board_audio.h; babytalk:audio_config/1 returns {error, custom_board}. That component
+        can include board_audio.h by adding atomvm_babytalk to its REQUIRES.
 endchoice

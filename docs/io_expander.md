@@ -21,8 +21,6 @@ The PI4IOE5V6408's power-on default is measurable and matters: both its pull reg
 (enable 0x0B, select 0x0D) read `ff` and `00` on a cold-booted board -- all eight pins
 weakly **pulled down**. BabyTalk never writes the pull registers, so a board that last ran
 other firmware keeps *that* firmware's pull configuration until the next cold power-on.
-(Firmware built with `CONFIG_BABYTALK_DEBUG` can read the pull registers: see
-`babytalk:io_probe/2`, atomvm/README.md.)
 
 ## M5Stack Tab5
 

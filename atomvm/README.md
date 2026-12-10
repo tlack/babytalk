@@ -297,13 +297,15 @@ Tab5 its WiFi. Nothing else drives that pin, so the C6 stays off -- and `esp_hos
 a link -- until the app says so:
 
 ```erlang
-ok = babytalk:io_pin_set(#{port => 0, sda => 31, scl => 32}, 16#44, 0, 1),   % the C6's rail on
-ok = babytalk:audio_config(m5stack_tab5).                                    % the Tab5's codecs
+ok = babytalk:io_pin_set(#{port => 0, sda => 31, scl => 32}, {pi4ioe5v6408, 16#44}, 0, 1),  % the C6's rail on
+ok = babytalk:audio_config(m5stack_tab5).                                                   % the Tab5's codecs
 ```
 
-`io_pin_set(I2c, Addr, Pin, Level)` takes the same `i2c` section `audio_config/1` does (`sda`
-31, `scl` 32 is the Tab5's system I2C), an expander address, a pin 0..7 and a level (0 or 1).
-It drives **only that pin**: the expander's others keep their direction and level, which here
+`io_pin_set(I2c, {Expander, Addr}, Pin, Level)` takes the same `i2c` section `audio_config/1`
+does (`sda` 31, `scl` 32 is the Tab5's system I2C), and names the chip the way the amp and
+power switches do: `{ch32v003, Addr}` (pins 0..7), `{pca9555, Addr}` (also TCA9555, XL9555;
+pins 0..15) or `{pi4ioe5v6408, Addr}` (pins 0..7), then a pin and a level (0 or 1). It drives
+**only that pin**: the expander's others keep their direction and level, which here
 matters -- the Tab5's `0x44` also switches its USB rail, its charge enable and its power-off
 pulse, and driving those as outputs is not what an app wants.
 
@@ -317,6 +319,57 @@ by hand makes the next boot look fixed.)
 This works the same in a custom-board build (`CONFIG_BABYTALK_BOARD_CUSTOM`): the expander
 driver is board-independent -- as long as `Part` names a supported expander, `io_pin_set/4`
 drives it, audio configuration or no.
+
+### Reading expander pins: io_pin_get/2, io_status/2
+
+`io_pin_get(Part, Pin)` returns `{ok, Level}` for one pin of an expander, `Part` being the
+same `{Expander, Address}` tuple `io_pin_set/4` takes. A pin configured as input answers from
+the chip with its actual level, whatever drives it -- a PCA9555 from its input ports
+(0x00/0x01), a PI4IOE5V6408 from its input status register (0x0F) -- and the read configures
+nothing. A pin the driver drives reports what the driver last drove: the PI4IOE5V6408's
+output registers do not read back, and the write-only CH32V003 has nothing to read at all
+(`{error, unknown_state}` before the driver first drives the chip). The driver's bus has to
+be up already (`audio_config/1` or an `io_pin_set/4` brings it up). Naming the expander
+matters even for a read: pointing `Part` at a different kind of chip reads the wrong
+registers, and the levels are nonsense.
+
+`io_status(Board, Part)` reads all of an expander's pins at once and says what they do:
+
+```erlang
+#{state := 1, function := c6_power} = maps:get(0, babytalk:io_status(m5stack_tab5, {pi4ioe5v6408, 16#44})),
+#{state := 0, function := unused}   = maps:get(1, babytalk:io_status(m5stack_tab5, {pi4ioe5v6408, 16#44})),
+```
+
+`Board` is a name `audio_presets()` lists (or `custom`), and `Part` has to be one of that
+board's expanders -- the board's map is the check that `Expander` really is the chip at
+`Address`. Every pin is in the result, `state` the level as `io_pin_get/2` reads it and
+`function` what the board's documentation says the pin does: `amp_enable`, `c6_power`,
+`lcd_reset`, `gnss_power`...; `unused` for a pin the board wires to nothing, `unknown` for a
+pin whose function no documentation names. The maps live in
+`lib/babytalk/src/babytalk_io_lib.erl`, one per board, taken from the boards' own
+documentation: M5Stack's Tab5 factory firmware, LilyGO's LilyGoLib hardware notes, and
+`docs/BOARD_WAVESHARE_S3_CAM.md` (whose vendor's expander pin comments are copied from
+another board, so only its two pins confirmed on the board are named). The per-board
+tables -- every pin's function and polarity, plus each board's internal and external pull
+configuration -- are in
+[docs/io_expander.md](../docs/io_expander.md).
+
+On a custom board the levels read the same -- the expander driver is board-independent --
+but every function starts `unknown`: `io_status(custom, Part)` accepts any expander (there
+is no preset to check `Part` against) until you describe the board. Edit `custom_pins()` in
+`babytalk_io_lib.erl` -- replace its `any_pins` with a map like the built-in boards': one
+entry per expander, keyed by `{Expander, Address}`, and per pin what it switches on your
+board (a function name of your choosing -- keep the built-ins' `snake_case` style) or
+`unused` for a pin connected to nothing; a pin the map leaves out stays `unknown`:
+
+```erlang
+custom_pins() ->
+    #{{pi4ioe5v6408, 16#44} => #{0 => c6_power, 1 => unused, 2 => my_board_led}}.
+```
+
+Then rebuild the app. A named pin the app drives with `io_pin_set/4` and checks with
+`io_status/2` reads as documentation as much as code -- the built-in boards' maps are exactly
+that.
 
 ### Other audio chips
 
@@ -497,9 +550,16 @@ receive {babytalk_play, R, done} -> ok end.
 - **`audio_config(Board | Changes) -> ok | {error, term()}`**: use another board.
 - **`audio_preset(Name) -> {ok, Map} | {error, {unknown_board, Name}}`**: a preset's full map.
 - **`audio_presets() -> [Name]`**: the presets compiled in.
-- **`io_pin_set(I2c, Addr, Pin, Level) -> ok | {error, term()}`**: one pin (0..7) of a
-  PI4IOE5V6408 expander, whatever the audio config does with the expander's other pins: for a
-  board part that is neither an amp nor a rail (the Tab5's C6: [above](#a-switched-board-part-on-an-expander-pin-the-tab5s-c6)).
+- **`io_pin_set(I2c, {Expander, Addr}, Pin, Level) -> ok | {error, term()}`**: one pin of an
+  IO expander -- any kind the amp/power switches take -- whatever the audio config does with
+  the expander's other pins: for a board part that is neither an amp nor a rail
+  (the Tab5's C6: [above](#a-switched-board-part-on-an-expander-pin-the-tab5s-c6)).
+- **`io_pin_get({Expander, Addr}, Pin) -> {ok, 0 | 1} | {error, term()}`**: a pin's level
+  ([above](#reading-expander-pins-io_pin_get2-io_status2)).
+- **`io_status(Board, {Expander, Addr}) -> #{Pin => #{state, function}} | {error, term()}`**:
+  every pin of one of a board's expanders, its level and what it does
+  ([above](#reading-expander-pins-io_pin_get2-io_status2); per-board pin tables with
+  polarity and pulls: [docs/io_expander.md](../docs/io_expander.md)).
 
 Keys, examples and errors: [Boards and pins](#boards-and-pins).
 

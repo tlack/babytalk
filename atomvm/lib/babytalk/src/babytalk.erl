@@ -8,11 +8,13 @@
 -export([transcribe/1, transcribe_sync/2, listen/1, stop_listening/0, record/1,
          say/1, say/2, say_sync/2, say_sync/3, play/2, play/3, tones/2, rms/1, speak/1, speak/2,
          phrase/1, cache/1, info/0, heap_info/0, reserve_at_boot/1,
-         audio_config/0, audio_config/1, audio_preset/1, audio_presets/0, io_pin_set/4]).
+         audio_config/0, audio_config/1, audio_preset/1, audio_presets/0,
+         io_pin_set/4, io_pin_get/2, io_status/2]).
 %% AtomVM binds NIFs only to external calls (Module:Fun), so NIFs wrapped here are exported
-%% and called as ?MODULE:name_nif(...).
+%% and called as ?MODULE:name_nif(...) -- or babytalk:name_nif(...) from babytalk_io_lib.
 -export([transcribe_nif/1, listen_nif/1, say_nif/2, play_nif/3, tones_nif/2,
-         audio_config_nif/1, audio_current_nif/0, audio_presets_nif/0, io_pin_set_nif/4]).
+         audio_config_nif/1, audio_current_nif/0, audio_presets_nif/0,
+         io_pin_set_nif/5, io_pin_get_nif/3, io_pins_nif/2]).
 
 -type info() :: [{score, float() | undefined} | {span, {integer(), integer()}} | {frames, integer()}
                  | {fe_ms | model_ms | dec_ms, float()}].
@@ -229,11 +231,11 @@ reserve_at_boot(On) when is_boolean(On) ->
                      {speaker, [codec, address]},
                      {amp, switch}, {power, switch}]).
 
--spec audio_config() -> {ok, audio_config()} | {error, custom_board}.
+-spec audio_config() -> {ok, audio_config()} | {error, custom_board | {unsupported, switch}}.
 audio_config() ->
     case ?MODULE:audio_current_nif() of
         undefined -> {error, custom_board};
-        T -> {ok, from_tuple(T)}
+        T -> try {ok, from_tuple(T)} catch throw:E -> {error, E} end
     end.
 
 -spec audio_config(atom() | audio_config()) -> ok | {error, term()}.
@@ -256,10 +258,10 @@ audio_config(Changes) when is_map(Changes) ->
 audio_presets() -> [Name || {Name, _} <- ?MODULE:audio_presets_nif()].
 
 %% A preset's full configuration (a starting point for your own board's).
--spec audio_preset(atom()) -> {ok, audio_config()} | {error, {unknown_board, atom()}}.
+-spec audio_preset(atom()) -> {ok, audio_config()} | {error, {unknown_board, atom()} | {unsupported, switch}}.
 audio_preset(Name) ->
     case lists:keyfind(Name, 1, ?MODULE:audio_presets_nif()) of
-        {_, T} -> {ok, from_tuple(T)};
+        {_, T} -> try {ok, from_tuple(T)} catch throw:E -> {error, E} end;
         false -> {error, {unknown_board, Name}}
     end.
 
@@ -267,21 +269,24 @@ audio_config_nif(_Tuple) -> erlang:nif_error(undefined).
 audio_current_nif() -> erlang:nif_error(undefined).
 audio_presets_nif() -> erlang:nif_error(undefined).
 
-%% Set one pin (0..7) of a PI4IOE5V6408 IO expander high (1) or low (0), whatever the audio
-%% configuration does with the expander's other pins. I2c is the i2c section audio_config/1
-%% takes: #{port => P, sda => P, scl => P, speed_hz => Hz (default 100000)}.
+%% Drive one pin of an IO expander high (1) or low (0), whatever the audio configuration does
+%% with the expander's other pins. Part names the chip the way the amp/power switches in
+%% audio_config/1 do: {ch32v003, Addr} (Waveshare's, pins 0..7), {pca9555, Addr} (also
+%% TCA9555, XL9555; pins 0..15) or {pi4ioe5v6408, Addr} (pins 0..7). I2c is the i2c section
+%% audio_config/1 takes: #{port => P, sda => P, scl => P, speed_hz => Hz (default 100000)}.
 %%
 %% The driver has one I2C bus, shared with the audio board: if the board isn't up yet the bus
 %% comes up here on these pins, and a later audio_config/1 shares it (its pins then don't
 %% matter). Errors: {error, i2c_bus} (bus failure), {error, no_answer} (the expander didn't
-%% answer), {error, badarg} (invalid GPIO/port/clock), {error, {bad_value, Where}}.
+%% answer), {error, badarg} (invalid GPIO/port/clock/address/pin/level),
+%% {error, {bad_value, Where}}, {error, {unknown_key, [i2c, K]}}.
 %%
 %% For a board part that is a switched expander pin rather than an amp or a rail: the M5Stack
-%% Tab5 switches its on-board C6 (WiFi) with pin 0 of the expander at 0x44 (WLAN_PWR_EN, on the
-%% board's I2C: SDA 31, SCL 32). The C6 has to be powered before its SDIO bring-up at boot, so
-%% this is an app's first act -- see the README.
--spec io_pin_set(map(), 16#08..16#77, 0..7, 0 | 1) -> ok | {error, term()}.
-io_pin_set(I2c, Addr, Pin, Level) when is_map(I2c) ->
+%% Tab5 switches its on-board C6 (WiFi) with pin 0 of its PI4IOE5V6408 at 0x44 (WLAN_PWR_EN,
+%% on the board's I2C: SDA 31, SCL 32). The C6 has to be powered before its SDIO bring-up at
+%% boot, so this is an app's first act -- see the README.
+-spec io_pin_set(map(), {ch32v003 | pca9555 | pi4ioe5v6408, 16#08..16#77}, 0..15, 0 | 1) -> ok | {error, term()}.
+io_pin_set(I2c, {Exp, Addr}, Pin, Level) when is_map(I2c), is_atom(Exp) ->
     try
         Port = maps:get(port, I2c), Sda = maps:get(sda, I2c), Scl = maps:get(scl, I2c),
         Hz = maps:get(speed_hz, I2c, 100000),
@@ -289,11 +294,12 @@ io_pin_set(I2c, Addr, Pin, Level) when is_map(I2c) ->
         _ = enc(pin, Sda, [i2c, sda]),
         _ = enc(pin, Scl, [i2c, scl]),
         _ = enc(int, Hz, [i2c, speed_hz]),
+        Kind = babytalk_io_lib:exp_to(Exp),
         case is_integer(Addr) andalso Addr >= 16#08 andalso Addr =< 16#77 of
             true -> ok;
             false -> throw({bad_value, [address]})
         end,
-        case is_integer(Pin) andalso Pin >= 0 andalso Pin =< 7 of
+        case is_integer(Pin) andalso Pin >= 0 andalso Pin < babytalk_io_lib:pin_count(Kind) of
             true -> ok;
             false -> throw({bad_value, [pin]})
         end,
@@ -301,15 +307,54 @@ io_pin_set(I2c, Addr, Pin, Level) when is_map(I2c) ->
             true -> ok;
             false -> throw({bad_value, [level]})
         end,
-        ?MODULE:io_pin_set_nif({Port, Sda, Scl, Hz}, Addr, Pin, Level)
+        ?MODULE:io_pin_set_nif({Port, Sda, Scl, Hz}, Kind, Addr, Pin, Level)
     catch
         throw:E -> {error, E};
         error:{badkey, K} -> {error, {unknown_key, [i2c, K]}}
     end;
-io_pin_set(_I2c, _Addr, _Pin, _Level) ->
-    {error, {bad_value, [i2c]}}.
+io_pin_set(_I2c, _Part, _Pin, _Level) ->
+    {error, {bad_value, [expander]}}.
 
-io_pin_set_nif(_I2c, _Addr, _Pin, _Level) -> erlang:nif_error(undefined).
+io_pin_set_nif(_I2c, _Kind, _Addr, _Pin, _Level) -> erlang:nif_error(undefined).
+
+%% Read the level of one pin of an IO expander: {ok, 0 | 1}. A PCA9555 answers from its input
+%% ports (0x00/0x01) with every pin's actual level; a PI4IOE5V6408 reads input pins from its
+%% input status register (0x0F) and driven outputs from its direction/output/Hi-Z registers
+%% (0x03/0x05/0x07, returning {error, unknown_state} for an output pin left high-impedance);
+%% the write-only CH32V003 answers from the driver's output shadow ({error, unknown_state}
+%% before the driver first drives the chip). Part is
+%% the same {Expander, Address} tuple io_pin_set/4 takes, and Expander must name the chip
+%% actually at Address: reads change nothing, but the wrong kind reads the wrong registers
+%% and the levels are nonsense. The driver's bus has to be up already (audio_config/1 or an
+%% io_pin_set/4 brings it up). Errors: {error, i2c_bus} (no bus), {error, no_answer} (the
+%% expander didn't answer), {error, badarg} (a pin out of range for the expander),
+%% {error, unknown_state}, {error, {bad_value, Where}}.
+-spec io_pin_get({ch32v003 | pca9555 | pi4ioe5v6408, 16#08..16#77}, 0..15) ->
+        {ok, 0 | 1} | {error, term()}.
+io_pin_get(Part, Pin) ->
+    try babytalk_io_lib:pin_get(Part, Pin)
+    catch throw:E -> {error, E} end.
+
+%% The pins of one of a board's IO expanders, and what each does: io_status(Board, Part)
+%% returns #{Pin => #{state => State, function => Fun}} for every pin of the expander. Board
+%% is a name audio_presets() lists (or custom), Part the same {Expander, Address} tuple
+%% io_pin_set/4 takes -- the board's map is the check that Expander really is the chip at
+%% Address. `state' is the pin's level as io_pin_get/2 reads it (unknown for the write-only
+%% ch32v003's pins before the driver first drives the chip, or a pi4ioe5v6408 output left
+%% high-impedance). `function' is what the board's
+%% documentation says the pin does -- c6_power, amp_enable, lcd_reset, gnss_power...
+%% -- unused for a pin connected to nothing; the maps live in babytalk_io_lib.erl, and a
+%% custom board starts with every function unknown (the README's "Reading expander pins" says
+%% how to fill them in). Errors: {error, {unknown_board, Board}}, {error, {no_expander,
+%% Board}}, {error, i2c_bus}, {error, no_answer}, {error, badarg}, {error, {bad_value, Where}}.
+-spec io_status(atom(), {ch32v003 | pca9555 | pi4ioe5v6408, 16#08..16#77}) ->
+        #{0..15 => #{state => 0 | 1 | unknown, function => atom()}} | {error, term()}.
+io_status(Board, Part) ->
+    try babytalk_io_lib:status(Board, Part)
+    catch throw:E -> {error, E} end.
+
+io_pin_get_nif(_Kind, _Addr, _Pin) -> erlang:nif_error(undefined).
+io_pins_nif(_Kind, _Addr) -> erlang:nif_error(undefined).
 
 apply_audio(Tuple) ->
     case ?MODULE:audio_config_nif(Tuple) of
@@ -372,7 +417,7 @@ switch_to({gpio, Pin}, _) when is_integer(Pin) -> [1, 0, Pin, 0];
 switch_to({gpio, Pin, active_low}, _) when is_integer(Pin) -> [1, 0, Pin, 1];
 switch_to({Exp, Addr, Pin}, W) -> switch_to({Exp, Addr, Pin, active_high}, W);
 switch_to({Exp, Addr, Pin, Pol}, W) when is_integer(Addr), is_integer(Pin), (Pol =:= active_low orelse Pol =:= active_high) ->
-    Kind = case Exp of ch32v003 -> 2; pca9555 -> 3; pi4ioe5v6408 -> 4; _ -> throw({bad_value, [W]}) end,
+    Kind = case Exp of ch32v003 -> 2; pca9555 -> 3; pi4ioe5v6408 -> 4; _ -> throw({bad_value, [W]}) end,  %% babytalk_io_lib:exp_to's encoding, with the switch's section in the error
     [Kind, Addr, Pin, case Pol of active_low -> 1; active_high -> 0 end];
 switch_to(_, W) -> throw({bad_value, [W]}).
 
@@ -398,7 +443,8 @@ switch_from([0, _, _, _]) -> none;
 switch_from([1, _, Pin, 0]) -> {gpio, Pin};
 switch_from([1, _, Pin, 1]) -> {gpio, Pin, active_low};
 switch_from([K, Addr, Pin, Low]) ->
-    Exp = case K of 2 -> ch32v003; 3 -> pca9555; 4 -> pi4ioe5v6408 end,
+    Exp = case K of 2 -> ch32v003; 3 -> pca9555; 4 -> pi4ioe5v6408;
+                    _ -> throw({unsupported, switch}) end,  %% not reachable from a checked config
     case Low of 1 -> {Exp, Addr, Pin, active_low}; _ -> {Exp, Addr, Pin} end.
 
 %% the C side's field number (1-based, board_audio_check) -> [Section, Key]

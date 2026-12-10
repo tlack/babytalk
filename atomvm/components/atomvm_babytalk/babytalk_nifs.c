@@ -23,9 +23,15 @@
 //   babytalk:audio_current_nif() -> Tuple | undefined (custom board)
 //   babytalk:audio_presets_nif() -> [{Name, Tuple}]
 //       (Tuple: board_audio_config_t flattened, in babytalk.erl's order; the maps live in Erlang)
-//   babytalk:io_pin_set_nif({Port, SDA, SCL, Hz}, Addr, Pin, Level)
+//   babytalk:io_pin_set_nif({Port, SDA, SCL, Hz}, Kind, Addr, Pin, Level)
 //       -> ok | {error, i2c_bus | no_answer | badarg}
-//       one pin of a PI4IOE5V6408, on a bus brought up here if the board isn't up yet
+//       one pin of an IO expander (Kind: a BA_CTL_* expander kind), on a bus brought up here
+//       if the board isn't up yet
+//   babytalk:io_pin_get_nif(Kind, Addr, Pin)
+//       -> 0 | 1 | {error, i2c_bus | no_answer | badarg | unknown_state}
+//   babytalk:io_pins_nif(Kind, Addr) -> {Levels, Known} | {error, i2c_bus | no_answer | badarg}
+//       the pins' state on the bus the board or io_pin_set brought up (Levels bit i is pin i,
+//       Known bit i says it means something; the write-only CH32V003 answers from its shadow)
 //
 // Inference (0.3-2 s) runs on our own FreeRTOS task, never on a scheduler: AtomVM has no
 // dirty NIFs. The model is the "model" flash partition (components/stt_engine).
@@ -58,9 +64,7 @@
 #include <freertos/task.h>
 
 #include "board_audio.h"
-#ifndef CONFIG_BABYTALK_BOARD_CUSTOM
-#include "board_audio_config.h"
-#endif
+#include "board_audio_config.h"  // the BA_CTL_* expander kinds, io_pin_set/get even on a custom board
 #include "tts_engine.h"
 #include "sram_pool.h"
 #include "stt_engine.h"
@@ -748,11 +752,12 @@ static term nif_audio_presets(Context *ctx, int argc, term argv[])
     return list;
 }
 
-// io_pin_set_nif({Port, SDA, SCL, Hz}, Addr, Pin, Level)
+// io_pin_set_nif({Port, SDA, SCL, Hz}, Kind, Addr, Pin, Level)
 //     -> ok | {error, i2c_bus | no_answer | badarg}
-// One pin of a PI4IOE5V6408, for a board part that is neither the amp nor a rail: the M5Stack
-// Tab5's on-board C6 is pin 0 of the expander at 0x44, and has to be powered before its SDIO
-// bring-up at boot. The expander's other pins keep their direction and level.
+// One pin of an IO expander, for a board part that is neither the amp nor a rail: the M5Stack
+// Tab5's on-board C6 is pin 0 of its PI4IOE5V6408 at 0x44, and has to be powered before its
+// SDIO bring-up at boot. Kind is a BA_CTL_* expander kind (2 ch32v003, 3 pca9555, 4
+// pi4ioe5v6408); the expander's other pins keep their direction and level.
 static term nif_io_pin_set(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -761,6 +766,7 @@ static term nif_io_pin_set(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(argv[1], term_is_integer);
     VALIDATE_VALUE(argv[2], term_is_integer);
     VALIDATE_VALUE(argv[3], term_is_integer);
+    VALIDATE_VALUE(argv[4], term_is_integer);
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     avm_int_t v[4];
     for (int i = 0; i < 4; i++) {
@@ -768,16 +774,70 @@ static term nif_io_pin_set(Context *ctx, int argc, term argv[])
         VALIDATE_VALUE(e, term_is_integer);
         v[i] = term_to_int(e);
     }
-    const avm_int_t addr = term_to_int(argv[1]);
-    const avm_int_t pin = term_to_int(argv[2]);
-    const avm_int_t level = term_to_int(argv[3]);
-    if (addr < 0x08 || addr > 0x77 || (level != 0 && level != 1))
+    const avm_int_t kind = term_to_int(argv[1]);
+    const avm_int_t addr = term_to_int(argv[2]);
+    const avm_int_t pin = term_to_int(argv[3]);
+    const avm_int_t level = term_to_int(argv[4]);
+    if (kind < BA_CTL_CH32V003 || kind > BA_CTL_PI4IOE5V6408 || addr < 0x08 || addr > 0x77
+        || pin < 0 || pin > (kind == BA_CTL_PCA9555 ? 15 : 7)
+        || (level != 0 && level != 1)) {
         return error_tuple(&ctx->heap, BADARG_ATOM);
+    }
     const int r = board_audio_pin_set((int) v[0], (int) v[1], (int) v[2], (int) v[3],
-                                      (uint8_t) addr, (int) pin, (int) level);
+                                      (int) kind, (uint8_t) addr, (int) pin, (int) level);
     if (!r) return OK_ATOM;
     if (r == -4) return error_tuple(&ctx->heap, BADARG_ATOM);
     return error_tuple(&ctx->heap, atom(ctx->global, r == -2 ? "\x09" "no_answer" : "\x07" "i2c_bus"));
+}
+
+// io_pin_get_nif(Kind, Addr, Pin) -> 0 | 1 | {error, i2c_bus | no_answer | badarg | unknown_state}
+// One pin's level, on the bus the board or io_pin_set brought up. Reads configure nothing:
+// a PI4IOE5V6408 or PCA9555 answers with the pin's actual level; the write-only CH32V003 has
+// nothing to read before the driver first drives it (-3 -> unknown_state).
+static term nif_io_pin_get(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_integer);
+    VALIDATE_VALUE(argv[2], term_is_integer);
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    const avm_int_t kind = term_to_int(argv[0]);
+    const avm_int_t addr = term_to_int(argv[1]);
+    const avm_int_t pin = term_to_int(argv[2]);
+    if (kind < BA_CTL_CH32V003 || kind > BA_CTL_PI4IOE5V6408 || addr < 0x08 || addr > 0x77
+        || pin < 0 || pin > (kind == BA_CTL_PCA9555 ? 15 : 7)) {
+        return error_tuple(&ctx->heap, BADARG_ATOM);
+    }
+    int level;
+    const int r = board_audio_pin_get((int) kind, (uint8_t) addr, (int) pin, &level);
+    if (!r) return term_from_int(level);
+    return error_tuple(&ctx->heap,
+                       atom(ctx->global, r == -2   ? "\x09" "no_answer"
+                                        : r == -3 ? "\x0D" "unknown_state"
+                                                  : "\x07" "i2c_bus"));
+}
+
+// io_pins_nif(Kind, Addr) -> {Levels, Known} | {error, i2c_bus | no_answer | badarg}
+// Every pin's state at once (io_status): Levels bit i is pin i's level, Known bit i says it
+// means something.
+static term nif_io_pins(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_integer);
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    const avm_int_t kind = term_to_int(argv[0]);
+    const avm_int_t addr = term_to_int(argv[1]);
+    if (kind < BA_CTL_CH32V003 || kind > BA_CTL_PI4IOE5V6408 || addr < 0x08 || addr > 0x77) {
+        return error_tuple(&ctx->heap, BADARG_ATOM);
+    }
+    uint16_t levels = 0, known = 0;
+    const int r = board_audio_pins_get((int) kind, (uint8_t) addr, &levels, &known);
+    if (r) return error_tuple(&ctx->heap, atom(ctx->global, r == -2 ? "\x09" "no_answer" : "\x07" "i2c_bus"));
+    term t = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(t, 0, term_from_int(levels));
+    term_put_tuple_element(t, 1, term_from_int(known));
+    return t;
 }
 
 static term ok_int(Context *ctx, avm_int_t v)
@@ -898,6 +958,8 @@ NIF(audio_config, nif_audio_config);
 NIF(audio_current, nif_audio_current);
 NIF(audio_presets, nif_audio_presets);
 NIF(io_pin_set, nif_io_pin_set);
+NIF(io_pin_get, nif_io_pin_get);
+NIF(io_pins, nif_io_pins);
 
 static const struct {
     const char *name;  // "fun/arity"
@@ -909,7 +971,8 @@ static const struct {
     {"info/0", &info_nif}, {"heap_info/0", &heap_info_nif},
     {"audio_config_nif/1", &audio_config_nif}, {"audio_current_nif/0", &audio_current_nif},
     {"audio_presets_nif/0", &audio_presets_nif},
-    {"io_pin_set_nif/4", &io_pin_set_nif},
+    {"io_pin_set_nif/5", &io_pin_set_nif},
+    {"io_pin_get_nif/3", &io_pin_get_nif}, {"io_pins_nif/2", &io_pins_nif},
 };
 
 // The Elixir module BabyTalk delegates to :babytalk, so only "babytalk:..." names resolve here.

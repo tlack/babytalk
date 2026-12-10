@@ -45,11 +45,12 @@
 #define WARMUP_FRAMES (MIC_RATE / 5)  // 200 ms
 
 // ------------------------------------------------------------------------------ I2C
-// One bus, shared by the audio board (audio_task) and any expander an app drives from a
-// scheduler thread (board_audio_pin_set). i2c_lock serializes bus setup/teardown, s_dev[],
-// the write-only CH32V003 shadow, and multi-register read-modify-write sequences. The
-// mutex is created once at startup (a constructor, before the scheduler runs), since
-// creating one from inside a critical section is against ESP-IDF's rules.
+// One bus, shared by the audio board (audio_task) and any expander an app accesses from a
+// scheduler thread (board_audio_pin_set/pins_get/pin_get). i2c_lock serializes bus
+// setup/teardown, s_dev[], the write-only CH32V003 shadow, and multi-register
+// read-modify-write sequences. The mutex is created once at startup (a constructor, before
+// the scheduler runs), since creating one from inside a critical section is against
+// ESP-IDF's rules.
 static StaticSemaphore_t s_i2c_buf;
 static SemaphoreHandle_t s_i2c_lock;
 
@@ -73,6 +74,19 @@ static int s_ndev;
 
 static bool pin_ok(int p, bool out) { return out ? GPIO_IS_VALID_OUTPUT_GPIO(p) : GPIO_IS_VALID_GPIO(p); }
 static bool addr_ok(int a) { return a >= 0x08 && a <= 0x77; }
+
+// a switch's kind, address and pin: a valid combination (the amp/rail checks use it too)
+static bool ctl_ok(const board_audio_ctl_t *c)
+{
+    switch (c->kind) {
+    case BA_CTL_NONE: return true;
+    case BA_CTL_GPIO: return pin_ok(c->pin, true);
+    case BA_CTL_CH32V003: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
+    case BA_CTL_PCA9555: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 16;
+    case BA_CTL_PI4IOE5V6408: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
+    default: return false;
+    }
+}
 
 // The bus, once. Whoever asks first sets its pins: the audio board at bring-up, or a board's
 // own expander pin (board_audio_pin_set) ahead of it. An I2C port something else already
@@ -137,6 +151,20 @@ static int rd(i2c_master_dev_handle_t d, uint8_t reg, uint8_t *val)
 }
 
 // ------------------------------------------------------------------------------ switches
+// The CH32V003's output register (0x03) is write-only and takes all eight pins at once: keep
+// a shadow per expander.
+static struct {
+    uint8_t addr, out;
+    bool used;
+} s_ch[2];
+
+static int ch_slot(uint8_t addr)
+{
+    for (int i = 0; i < 2; i++)
+        if (s_ch[i].used && s_ch[i].addr == addr) return i;
+    return -1;
+}
+
 // The PI4IOE5V6408's direction (0x03, 1 = output), output (0x05) and output Hi-Z (0x07,
 // 1 = high-Z) registers are all read/write. Read-modify-write only the requested pin's bits so
 // every other pin keeps its direction, Hi-Z state and level -- including pins set by another
@@ -159,20 +187,134 @@ static int pi_set(uint8_t addr, int pin, bool level)
     return 0;
 }
 
-// Drive one pin of a PI4IOE5V6408 without an audio configuration of it: any of the eight pins,
-// on any expander the bus carries. Brings the I2C bus up if the audio board hasn't (the first
-// caller's pins win). 0, else -1 (bus/device failure), -2 (nothing answered) or -4 (bad arg).
-int board_audio_pin_set(int i2c_port, int sda, int scl, int hz, uint8_t addr, int pin, int level)
+// Set a pin of the Waveshare CH32V003 expander (a write-only latch: no per-pin direction --
+// first use makes all eight pins outputs, all low)
+static int ch_set(uint8_t addr, int pin, bool level)
+{
+    i2c_master_dev_handle_t d = dev(addr);
+    int i = ch_slot(addr);
+    if (i < 0) {  // first use: all eight pins outputs, all low
+        i = s_ch[0].used ? 1 : 0;
+        if (s_ch[i].used || wr(d, 0x02, 0xFF)) return -1;
+        s_ch[i].used = true;
+        s_ch[i].addr = addr;
+        s_ch[i].out = 0;
+    }
+    uint8_t v = level ? (s_ch[i].out | (1 << pin)) : (s_ch[i].out & ~(1 << pin));
+    if (wr(d, 0x03, v)) return -1;
+    s_ch[i].out = v;
+    return 0;
+}
+
+// Set a pin of a PCA9555 / TCA9555 / XL9555 (16 pins: output registers 0x02/0x03, direction
+// 0x06/0x07, a direction bit 0 = output); `setup` the first time (its direction)
+static int pca_set(uint8_t addr, int pin, bool level, bool setup)
+{
+    i2c_master_dev_handle_t d = dev(addr);
+    const uint8_t port = pin >> 3, bit = 1 << (pin & 7);
+    uint8_t v;
+    if (rd(d, 0x02 + port, &v) || wr(d, 0x02 + port, level ? (v | bit) : (v & ~bit))) return -1;
+    if (setup && (rd(d, 0x06 + port, &v) || wr(d, 0x06 + port, v & ~bit))) return -1;
+    return 0;
+}
+
+// Drive one pin of an IO expander without an audio configuration of it: any pin, of any
+// expander of the kinds the amp/rail switches take. Brings the I2C bus up if the audio board
+// hasn't (the first caller's pins win). `kind` is a BA_CTL_* expander kind; the pin range is
+// the kind's. 0, else -1 (I2C bus/device failure), -2 (nothing answered) or -4 (invalid
+// argument: port, pins, speed, kind, address, pin or level).
+int board_audio_pin_set(int i2c_port, int sda, int scl, int hz, int kind, uint8_t addr, int pin,
+                        int level)
 {
     if (i2c_port < 0 || i2c_port >= SOC_I2C_NUM) return -4;
     if (!pin_ok(sda, true) || !pin_ok(scl, true)) return -4;
     if (hz < 10000 || hz > 1000000) return -4;
-    if (!addr_ok(addr) || pin < 0 || pin > 7 || (level != 0 && level != 1)) return -4;
+    const board_audio_ctl_t ctl = {.kind = (int8_t) kind, .addr = addr, .pin = (int8_t) pin,
+                                   .active_low = 0};
+    if (!ctl_ok(&ctl) || kind == BA_CTL_NONE || kind == BA_CTL_GPIO) return -4;
+    if (level != 0 && level != 1) return -4;
     i2c_lock();
     int r = -1;
-    if (!bus_up(i2c_port, sda, scl, hz) && dev(addr)) r = pi_set(addr, pin, level != 0) ? -2 : 0;
+    if (!bus_up(i2c_port, sda, scl, hz)) {
+        switch (kind) {
+        case BA_CTL_CH32V003:     r = ch_set(addr, pin, level != 0) ? -2 : 0; break;
+        case BA_CTL_PCA9555:      r = pca_set(addr, pin, level != 0, true) ? -2 : 0; break;
+        case BA_CTL_PI4IOE5V6408: r = pi_set(addr, pin, level != 0) ? -2 : 0; break;
+        }
+    }
     i2c_unlock();
     return r;
+}
+
+// Read an expander's pins' levels. The PCA9555 answers every pin's actual level from its input
+// ports (0x00/0x01). The PI4IOE5V6408's input status register (0x0F) reads input pins (output
+// pins read 0 there), so driven output pins come from its direction (0x03), output (0x05) and
+// Hi-Z (0x07) registers; an output pin left high-impedance is unknown. The write-only CH32V003
+// answers from the driver's output shadow. *levels bit i is pin i, *known bit i says that bit
+// means something. Reads configure nothing.
+static int pins_read(int kind, uint8_t addr, uint16_t *levels, uint16_t *known)
+{
+    if (!addr_ok(addr)) return -1;
+    switch (kind) {
+    case BA_CTL_PI4IOE5V6408: {
+        i2c_master_dev_handle_t d = dev(addr);
+        uint8_t in, dir, out, hiz;
+        if (!d) return -1;
+        if (rd(d, 0x0F, &in) || rd(d, 0x03, &dir) || rd(d, 0x05, &out) || rd(d, 0x07, &hiz))
+            return -2;
+        // 0x0F holds the incoming logic levels of input pins (output pins read 0 there).
+        // Actively driven output pins (dir = 1, hiz = 0) take their level from the output
+        // register (0x05); a pin configured as output while high-impedance (dir = 1, hiz = 1)
+        // is neither driven nor read by 0x0F, so its level is unknown.
+        const uint8_t driven = (uint8_t) (dir & (uint8_t) ~hiz);
+        const uint8_t floating_out = (uint8_t) (dir & hiz);
+        *levels = (uint16_t) ((in & (uint8_t) ~dir) | (out & driven));
+        *known = (uint16_t) (0xFF & (uint8_t) ~floating_out);
+        return 0;
+    }
+    case BA_CTL_PCA9555: {
+        i2c_master_dev_handle_t d = dev(addr);
+        uint8_t lo, hi;
+        if (!d) return -1;
+        if (rd(d, 0x00, &lo) || rd(d, 0x01, &hi)) return -2;
+        *levels = (uint16_t) (lo | (hi << 8));
+        *known = 0xFFFF;
+        return 0;
+    }
+    case BA_CTL_CH32V003: {
+        const int i = ch_slot(addr);
+        *levels = i < 0 ? 0 : s_ch[i].out;
+        *known = i < 0 ? 0 : 0xFF;
+        return 0;
+    }
+    default:
+        return -1;
+    }
+}
+
+// The state of every pin of an expander (board_audio.h)
+int board_audio_pins_get(int kind, uint8_t addr, uint16_t *levels, uint16_t *known)
+{
+    i2c_lock();
+    const int r = pins_read(kind, addr, levels, known);
+    i2c_unlock();
+    return r;
+}
+
+// The state of one pin (board_audio.h)
+int board_audio_pin_get(int kind, uint8_t addr, int pin, int *level)
+{
+    if (kind != BA_CTL_CH32V003 && kind != BA_CTL_PCA9555 && kind != BA_CTL_PI4IOE5V6408)
+        return -1;
+    if (pin < 0 || pin >= (kind == BA_CTL_PCA9555 ? 16 : 8)) return -1;
+    uint16_t levels, known;
+    i2c_lock();
+    const int r = pins_read(kind, addr, &levels, &known);
+    i2c_unlock();
+    if (r) return r;
+    if (!(known & (1 << pin))) return -3;  // the chip answers no read on this pin: unknown
+    *level = (int) ((levels >> pin) & 1);
+    return 0;
 }
 
 #ifndef CONFIG_BABYTALK_BOARD_CUSTOM
@@ -219,18 +361,6 @@ const board_audio_config_t *board_audio_config(void) { return &s_cfg; }
 // The audio configuration's (the expander checks are up with the expanders)
 static bool pin_opt(int p, bool out) { return p == -1 || pin_ok(p, out); }
 
-static bool ctl_ok(const board_audio_ctl_t *c)
-{
-    switch (c->kind) {
-    case BA_CTL_NONE: return true;
-    case BA_CTL_GPIO: return pin_ok(c->pin, true);
-    case BA_CTL_CH32V003: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
-    case BA_CTL_PCA9555: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 16;
-    case BA_CTL_PI4IOE5V6408: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
-    default: return false;
-    }
-}
-
 // field numbers: positions in babytalk.erl's tuple (1-based)
 int board_audio_check(const board_audio_config_t *c)
 {
@@ -257,21 +387,8 @@ int board_audio_check(const board_audio_config_t *c)
 }
 
 // ------------------------------------------------------------------------------ switches
-// The CH32V003's output register (0x03) is write-only and takes all eight pins at once: keep
-// a shadow per expander.
-static struct {
-    uint8_t addr, out;
-    bool used;
-} s_ch[2];
-
-static int ch_slot(uint8_t addr)
-{
-    for (int i = 0; i < 2; i++)
-        if (s_ch[i].used && s_ch[i].addr == addr) return i;
-    return -1;
-}
-
-// Set a switch on or off; `setup` the first time (the pin's direction)
+// The board's own amp and rail (the expanders themselves are up top, shared with
+// board_audio_pin_set). Set a switch on or off; `setup` the first time (the pin's direction)
 static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
 {
     const bool level = on != (c->active_low != 0);
@@ -282,29 +399,10 @@ static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
             if (gpio_config(&g) != ESP_OK) return -1;
         }
         return gpio_set_level(c->pin, level) == ESP_OK ? 0 : -1;
-    case BA_CTL_CH32V003: {
-        i2c_master_dev_handle_t d = dev(c->addr);
-        int i = ch_slot(c->addr);
-        if (i < 0) {  // first use: all eight pins outputs, all low
-            i = s_ch[0].used ? 1 : 0;
-            if (s_ch[i].used || wr(d, 0x02, 0xFF)) return -1;
-            s_ch[i].used = true;
-            s_ch[i].addr = c->addr;
-            s_ch[i].out = 0;
-        }
-        uint8_t v = level ? (s_ch[i].out | (1 << c->pin)) : (s_ch[i].out & ~(1 << c->pin));
-        if (wr(d, 0x03, v)) return -1;
-        s_ch[i].out = v;
-        return 0;
-    }
-    case BA_CTL_PCA9555: {  // output registers 0x02/0x03, direction 0x06/0x07 (0 = output)
-        i2c_master_dev_handle_t d = dev(c->addr);
-        const uint8_t port = c->pin >> 3, bit = 1 << (c->pin & 7);
-        uint8_t v;
-        if (rd(d, 0x02 + port, &v) || wr(d, 0x02 + port, level ? (v | bit) : (v & ~bit))) return -1;
-        if (setup && (rd(d, 0x06 + port, &v) || wr(d, 0x06 + port, v & ~bit))) return -1;
-        return 0;
-    }
+    case BA_CTL_CH32V003:
+        return ch_set(c->addr, c->pin, level);
+    case BA_CTL_PCA9555:
+        return pca_set(c->addr, c->pin, level, setup);
     case BA_CTL_PI4IOE5V6408:  // any of its eight pins (pi_set)
         return pi_set(c->addr, c->pin, level);
     default:
@@ -444,7 +542,9 @@ void board_audio_configure(const board_audio_config_t *c)
     }
     for (int i = 0; i < s_ndev; i++) i2c_master_bus_rm_device(s_dev[i].h);
     s_ndev = 0;
-    memset(s_ch, 0, sizeof(s_ch));
+    // the write-only CH32V003's latch survives the bus teardown (only the handles go), so its
+    // shadow does too -- a pin an app drove before a board change stays driven, and reads as
+    // much (s_ch)
     if (s_bus && s_own_bus) i2c_del_master_bus(s_bus);
     s_bus = NULL;
     s_port = -1;

@@ -2,13 +2,18 @@
 // (board_audio_config.h): any board made of these parts, on any pins --
 //   ES7210   4-channel mic ADC                            I2C + I2S in
 //   ES8311   mono codec: DAC for the speaker, and/or ADC for a mic
+//   ES8388   stereo codec: its DAC for the speaker, its ADC for a mic; only the DAC is driven
+//            here (the ES8388's ADC and line inputs stay powered down: a board that pairs it
+//            with an ES7210 mic -- the M5Stack Tab5 -- takes its mic from the ES7210)
 //   a speaker amp enable (NS4150B and the like) on a GPIO or an IO expander (CH32V003,
-//   PCA9555/TCA9555/XL9555), and optionally an audio power rail switched the same way
+//   PCA9555/TCA9555/XL9555, PI4IOE5V6408), and optionally an audio power rail switched the
+//   same way
 // Presets: the Waveshare ESP32-S3-CAM (ES7210 mics, ES8311 speaker, a CH32V003 switches the
 // rail and the amp; docs/BOARD_WAVESHARE_S3_CAM.md), the Waveshare ESP32-P4-WIFI6 (one
-// ES8311 for mic and speaker, amp on GPIO 53; docs/BOARD_WAVESHARE_P4_WIFI6.md) and the
+// ES8311 for mic and speaker, amp on GPIO 53; docs/BOARD_WAVESHARE_P4_WIFI6.md), the
 // LilyGO T-LoRa Pager (one ES8311 for mic and speaker, NS4150B amp on pin 1 of the XL9555
-// that also switches the board's other rails; pins from LilyGO's pins_arduino.h).
+// that also switches the board's other rails; pins from LilyGO's pins_arduino.h) and the
+// M5Stack Tab5 (ES7210 mics, ES8388 speaker, amp on a PI4IOE5V6408 pin).
 //
 // The ESP is always the I2S master at MCLK = 256 x Fs, so the codecs' dividers are one fixed
 // row of Espressif's tables for every rate; the mic and the speaker take turns on one I2S port.
@@ -17,9 +22,14 @@
 // ES7210 and ES8311 register sequences derived from Espressif's es7210 and es8311 drivers
 // (github.com/espressif/esp-bsp, components/es7210, es8311) and esp_codec_dev's es8311 (open +
 // start in BOTH mode), Copyright Espressif Systems (Shanghai) CO LTD, Apache-2.0
-// (licenses/Apache-2.0.txt); rewritten in C for one fixed configuration each.
+// (licenses/Apache-2.0.txt); rewritten in C for one fixed configuration each. The ES8388's DAC
+// sequence follows the ES8388 user guide's "start up playing" order and ESPHome's es8388
+// component (github.com/esphome/esphome), which the register numbers below match.
+//
+// The I2C bus and the IO expanders (the top of the file) are board-independent: a
+// custom-board build (CONFIG_BABYTALK_BOARD_CUSTOM, an audio driver of its own) compiles
+// them too, and board_audio_pin_set drives a pin the same there.
 #include <sdkconfig.h>
-#ifndef CONFIG_BABYTALK_BOARD_CUSTOM
 
 #include "board_audio.h"
 #include "board_audio_config.h"
@@ -39,49 +49,21 @@
 #define MIC_RATE 16000
 #define WARMUP_FRAMES (MIC_RATE / 5)  // 200 ms
 
-// ------------------------------------------------------------------------------ presets
-#define WAVESHARE_S3_CAM {                                                          \
-    .i2c_port = 0, .sda = 8, .scl = 7, .i2c_hz = 100000,                            \
-    .i2s_port = 0, .mclk = 10, .bclk = 11, .ws = 12, .dout = 14, .din = 13,         \
-    .mic = BA_CODEC_ES7210, .mic_addr = 0x40, .mic_gain = -1, .mic_slot = 0,        \
-    .spk = BA_CODEC_ES8311, .spk_addr = 0x18,                                       \
-    .amp = {BA_CTL_CH32V003, 0x24, 4, 0}, .power = {BA_CTL_CH32V003, 0x24, 6, 0}}
-#define WAVESHARE_P4_WIFI6 {                                                        \
-    .i2c_port = 0, .sda = 7, .scl = 8, .i2c_hz = 100000,                            \
-    .i2s_port = 0, .mclk = 13, .bclk = 12, .ws = 10, .dout = 9, .din = 11,          \
-    .mic = BA_CODEC_ES8311, .mic_addr = 0x18, .mic_gain = -1, .mic_slot = 0,        \
-    .spk = BA_CODEC_ES8311, .spk_addr = 0x18,                                       \
-    .amp = {BA_CTL_GPIO, 0, 53, 0}, .power = {BA_CTL_NONE, 0, -1, 0}}
-#define LILYGO_T_LORA_PAGER {                                                       \
-    .i2c_port = 0, .sda = 3, .scl = 2, .i2c_hz = 100000,                            \
-    .i2s_port = 0, .mclk = 10, .bclk = 11, .ws = 18, .dout = 45, .din = 17,         \
-    .mic = BA_CODEC_ES8311, .mic_addr = 0x18, .mic_gain = -1, .mic_slot = 0,        \
-    .spk = BA_CODEC_ES8311, .spk_addr = 0x18,                                       \
-    .amp = {BA_CTL_PCA9555, 0x20, 1, 0}, .power = {BA_CTL_NONE, 0, -1, 0}}
+// ------------------------------------------------------------------------------ I2C
+// One bus, shared by the audio board and any expander an app drives on its own (below).
+static i2c_master_bus_handle_t s_bus;
+static bool s_own_bus;  // we created it (else someone else's, shared: never deleted)
+static int32_t s_hz = 100000;  // the bus's clock, for every device added to it
+static struct {
+    uint8_t addr;
+    i2c_master_dev_handle_t h;
+} s_dev[8];
+static int s_ndev;
 
-const board_audio_preset_t board_audio_presets[] = {
-    {"\x10" "waveshare_s3_cam", WAVESHARE_S3_CAM},
-    {"\x12" "waveshare_p4_wifi6", WAVESHARE_P4_WIFI6},
-    {"\x13" "lilygo_t_lora_pager", LILYGO_T_LORA_PAGER},
-};
-const int board_audio_n_presets = sizeof(board_audio_presets) / sizeof(board_audio_presets[0]);
-
-// until the app configures another: the firmware's default board (Kconfig)
-#if defined(CONFIG_BABYTALK_BOARD_WAVESHARE_P4_WIFI6)
-static board_audio_config_t s_cfg = WAVESHARE_P4_WIFI6;
-#elif defined(CONFIG_BABYTALK_BOARD_LILYGO_T_LORA_PAGER)
-static board_audio_config_t s_cfg = LILYGO_T_LORA_PAGER;
-#else
-static board_audio_config_t s_cfg = WAVESHARE_S3_CAM;
-#endif
-
-const board_audio_config_t *board_audio_config(void) { return &s_cfg; }
-
-// ------------------------------------------------------------------------------ checking
 static bool pin_ok(int p, bool out) { return out ? GPIO_IS_VALID_OUTPUT_GPIO(p) : GPIO_IS_VALID_GPIO(p); }
-static bool pin_opt(int p, bool out) { return p == -1 || pin_ok(p, out); }
 static bool addr_ok(int a) { return a >= 0x08 && a <= 0x77; }
 
+// a switch's kind, address and pin: a valid combination (the amp/rail checks use it too)
 static bool ctl_ok(const board_audio_ctl_t *c)
 {
     switch (c->kind) {
@@ -89,53 +71,43 @@ static bool ctl_ok(const board_audio_ctl_t *c)
     case BA_CTL_GPIO: return pin_ok(c->pin, true);
     case BA_CTL_CH32V003: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
     case BA_CTL_PCA9555: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 16;
+    case BA_CTL_PI4IOE5V6408: return addr_ok(c->addr) && c->pin >= 0 && c->pin < 8;
     default: return false;
     }
 }
 
-// field numbers: positions in babytalk.erl's tuple (1-based)
-int board_audio_check(const board_audio_config_t *c)
+// The bus, once. Whoever asks first sets its pins: the audio board at bring-up, or a board's
+// own expander pin (board_audio_pin_set) ahead of it. An I2C port something else already
+// opened (a camera's SCCB, a display, the app) is shared instead.
+static int bus_up(int port, int sda, int scl, int hz)
 {
-    const bool mic = c->mic != BA_CODEC_NONE, spk = c->spk != BA_CODEC_NONE;
-    if (c->i2c_port < 0 || c->i2c_port >= SOC_I2C_NUM) return 1;
-    if (!pin_ok(c->sda, true)) return 2;
-    if (!pin_ok(c->scl, true)) return 3;
-    if (c->i2c_hz < 10000 || c->i2c_hz > 1000000) return 4;
-    if (c->i2s_port < 0 || c->i2s_port >= SOC_I2S_NUM) return 5;
-    if (!pin_opt(c->mclk, true)) return 6;
-    if (!pin_ok(c->bclk, true)) return 7;
-    if (!pin_ok(c->ws, true)) return 8;
-    if (spk ? !pin_ok(c->dout, true) : !pin_opt(c->dout, true)) return 9;
-    if (mic ? !pin_ok(c->din, false) : !pin_opt(c->din, false)) return 10;
-    if (c->mic < BA_CODEC_NONE || c->mic > BA_CODEC_ES8311) return 11;
-    if (mic && !addr_ok(c->mic_addr)) return 12;
-    if (c->mic_gain < -1 || c->mic_gain > (c->mic == BA_CODEC_ES7210 ? 14 : 7)) return 13;
-    if (c->mic_slot != 0 && c->mic_slot != 1) return 14;
-    if (c->spk != BA_CODEC_NONE && c->spk != BA_CODEC_ES8311) return 15;
-    if (spk && !addr_ok(c->spk_addr)) return 16;
-    if (!ctl_ok(&c->amp)) return 17;
-    if (!ctl_ok(&c->power)) return 21;
+    if (s_bus) return 0;
+    if (i2c_master_get_bus_handle(port, &s_bus) == ESP_OK) {
+        s_own_bus = false;
+        return 0;
+    }
+    const i2c_master_bus_config_t bc = {
+        .i2c_port = port, .sda_io_num = sda, .scl_io_num = scl,
+        .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
+        .flags = {.enable_internal_pullup = true},
+    };
+    if (i2c_new_master_bus(&bc, &s_bus) != ESP_OK) {
+        s_bus = NULL;
+        return -1;
+    }
+    s_own_bus = true;
+    s_hz = hz;
     return 0;
 }
 
-// ------------------------------------------------------------------------------ I2C
-static i2c_master_bus_handle_t s_bus;
-static bool s_own_bus;  // we created it (else someone else's, shared: never deleted)
-static struct {
-    uint8_t addr;
-    i2c_master_dev_handle_t h;
-} s_dev[4];
-static int s_ndev;
-static int s_ready;
-static i2s_chan_handle_t s_rx;
-
 static i2c_master_dev_handle_t dev(uint8_t addr)
 {
+    if (!s_bus) return NULL;
     for (int i = 0; i < s_ndev; i++)
         if (s_dev[i].addr == addr) return s_dev[i].h;
-    if (s_ndev == 4) return NULL;
+    if (s_ndev == 8) return NULL;
     i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr,
-                              .scl_speed_hz = (uint32_t) s_cfg.i2c_hz};
+                              .scl_speed_hz = (uint32_t) s_hz};
     i2c_master_dev_handle_t h;
     if (i2c_master_bus_add_device(s_bus, &dc, &h) != ESP_OK) return NULL;
     s_dev[s_ndev].addr = addr;
@@ -169,7 +141,255 @@ static int ch_slot(uint8_t addr)
     return -1;
 }
 
-// Set a switch on or off; `setup` the first time (the pin's direction)
+// The PI4IOE5V6408's config registers (dir 0x03, out 0x05, Hi-Z 0x07) are write-only, and a
+// dir bit is 1 = output: keep a shadow per expander. A pin is switched to output only when
+// it is first driven -- the expander's other pins belong to whatever else the board wires to
+// it (the M5Stack Tab5's expander at 0x44 also switches the USB rail, the charge enable and
+// the power-off pulse). Any of the eight pins can be driven: an amp, a rail, or a
+// co-processor's (board_audio_pin_set).
+#define PI_MAX 4
+
+static struct {
+    uint8_t addr, dir, out;
+    bool used;
+} s_pi[PI_MAX];
+
+static int pi_slot(uint8_t addr)
+{
+    for (int i = 0; i < PI_MAX; i++)
+        if (s_pi[i].used && s_pi[i].addr == addr) return i;
+    return -1;
+}
+
+// Drive pin 0..7 of the expander at `addr` (the others keep their direction and level)
+static int pi_set(uint8_t addr, int pin, bool level)
+{
+    if (pin < 0 || pin > 7) return -1;
+    i2c_master_dev_handle_t d = dev(addr);
+    if (!d) return -1;
+    int i = pi_slot(addr);
+    if (i < 0) {  // first use: remember it, no pin driven yet
+        for (i = 0; i < PI_MAX && s_pi[i].used; i++) {}
+        if (i == PI_MAX) return -1;
+        if (wr(d, 0x07, 0x00)) return -1;  // none of its pins high-Z
+        s_pi[i].used = true;
+        s_pi[i].addr = addr;
+        s_pi[i].dir = 0x00;
+        s_pi[i].out = 0x00;
+    }
+    const uint8_t bit = (uint8_t) (1 << pin);
+    const uint8_t dir = (uint8_t) (s_pi[i].dir | bit);
+    const uint8_t out = level ? (uint8_t) (s_pi[i].out | bit) : (uint8_t) (s_pi[i].out & ~bit);
+    if (wr(d, 0x03, dir) || wr(d, 0x05, out)) return -1;
+    s_pi[i].dir = dir;
+    s_pi[i].out = out;
+    return 0;
+}
+
+// Set a pin of the Waveshare CH32V003 expander (a write-only latch: no per-pin direction --
+// first use makes all eight pins outputs, all low)
+static int ch_set(uint8_t addr, int pin, bool level)
+{
+    i2c_master_dev_handle_t d = dev(addr);
+    int i = ch_slot(addr);
+    if (i < 0) {  // first use: all eight pins outputs, all low
+        i = s_ch[0].used ? 1 : 0;
+        if (s_ch[i].used || wr(d, 0x02, 0xFF)) return -1;
+        s_ch[i].used = true;
+        s_ch[i].addr = addr;
+        s_ch[i].out = 0;
+    }
+    uint8_t v = level ? (s_ch[i].out | (1 << pin)) : (s_ch[i].out & ~(1 << pin));
+    if (wr(d, 0x03, v)) return -1;
+    s_ch[i].out = v;
+    return 0;
+}
+
+// Set a pin of a PCA9555 / TCA9555 / XL9555 (16 pins: output registers 0x02/0x03, direction
+// 0x06/0x07, a direction bit 0 = output); `setup` the first time (its direction)
+static int pca_set(uint8_t addr, int pin, bool level, bool setup)
+{
+    i2c_master_dev_handle_t d = dev(addr);
+    const uint8_t port = pin >> 3, bit = 1 << (pin & 7);
+    uint8_t v;
+    if (rd(d, 0x02 + port, &v) || wr(d, 0x02 + port, level ? (v | bit) : (v & ~bit))) return -1;
+    if (setup && (rd(d, 0x06 + port, &v) || wr(d, 0x06 + port, v & ~bit))) return -1;
+    return 0;
+}
+
+// Drive one pin of an IO expander without an audio configuration of it: any pin, of any
+// expander of the kinds the amp/rail switches take. Brings the I2C bus up if the audio board
+// hasn't (the first caller's pins win). `kind` is a BA_CTL_* expander kind; the pin range is
+// the kind's. 0, or -1 (bus, pins, kind, address or pin) or -2 (nothing answered).
+int board_audio_pin_set(int i2c_port, int sda, int scl, int hz, int kind, uint8_t addr, int pin,
+                        int level)
+{
+    if (i2c_port < 0 || i2c_port >= SOC_I2C_NUM) return -1;
+    if (!pin_ok(sda, true) || !pin_ok(scl, true)) return -1;
+    if (hz < 10000 || hz > 1000000) return -1;
+    const board_audio_ctl_t ctl = {.kind = (int8_t) kind, .addr = addr, .pin = (int8_t) pin,
+                                   .active_low = 0};
+    if (!ctl_ok(&ctl)) return -1;
+    if (bus_up(i2c_port, sda, scl, hz)) return -1;
+    int r;
+    switch (kind) {
+    case BA_CTL_CH32V003:     r = ch_set(addr, pin, level != 0); break;
+    case BA_CTL_PCA9555:      r = pca_set(addr, pin, level != 0, true); break;
+    case BA_CTL_PI4IOE5V6408: r = pi_set(addr, pin, level != 0); break;
+    default: return -1;  // ctl_ok lets a GPIO through; that is not an expander
+    }
+    return r ? -2 : 0;
+}
+
+// Read an expander's pins' levels. A pin configured as input answers from the chip: the
+// PI4IOE5V6408's input status register (0x0F) and the PCA9555's input ports (0x00/0x01) hold
+// the pins' actual levels. A pin the driver drives answers from the driver's output shadow --
+// the CH32V003 is write-only outright, and the PI4IOE5V6408's output registers do not read
+// back. *levels bit i is pin i, *known bit i says that bit means something. Reads configure
+// nothing.
+static int pins_read(int kind, uint8_t addr, uint16_t *levels, uint16_t *known)
+{
+    if (!addr_ok(addr)) return -1;
+    switch (kind) {
+    case BA_CTL_PI4IOE5V6408: {
+        i2c_master_dev_handle_t d = dev(addr);
+        uint8_t v;
+        if (!d) return -1;
+        if (rd(d, 0x0F, &v)) return -2;
+        // 0x0F holds "the incoming logic levels of the GPIOs set as inputs": a pin the
+        // driver drives does not read back -- its level is the output shadow's
+        const int i = pi_slot(addr);
+        const uint8_t dir = i < 0 ? 0x00 : s_pi[i].dir;
+        const uint8_t out = i < 0 ? 0x00 : s_pi[i].out;
+        *levels = (uint16_t) ((v & (uint8_t) ~dir) | (out & dir));
+        *known = 0xFF;
+        return 0;
+    }
+    case BA_CTL_PCA9555: {
+        i2c_master_dev_handle_t d = dev(addr);
+        uint8_t lo, hi;
+        if (!d) return -1;
+        if (rd(d, 0x00, &lo) || rd(d, 0x01, &hi)) return -2;
+        *levels = (uint16_t) (lo | (hi << 8));
+        *known = 0xFFFF;
+        return 0;
+    }
+    case BA_CTL_CH32V003: {
+        const int i = ch_slot(addr);
+        *levels = i < 0 ? 0 : s_ch[i].out;
+        *known = i < 0 ? 0 : 0xFF;
+        return 0;
+    }
+    default:
+        return -1;
+    }
+}
+
+// The state of every pin of an expander (board_audio.h)
+int board_audio_pins_get(int kind, uint8_t addr, uint16_t *levels, uint16_t *known)
+{
+    return pins_read(kind, addr, levels, known);
+}
+
+// The state of one pin (board_audio.h)
+int board_audio_pin_get(int kind, uint8_t addr, int pin, int *level)
+{
+    if (kind != BA_CTL_CH32V003 && kind != BA_CTL_PCA9555 && kind != BA_CTL_PI4IOE5V6408)
+        return -1;
+    if (pin < 0 || pin >= (kind == BA_CTL_PCA9555 ? 16 : 8)) return -1;
+    uint16_t levels, known;
+    const int r = pins_read(kind, addr, &levels, &known);
+    if (r) return r;
+    if (!(known & (1 << pin))) return -3;  // the chip answers no read on this pin: unknown
+    *level = (int) ((levels >> pin) & 1);
+    return 0;
+}
+
+#ifndef CONFIG_BABYTALK_BOARD_CUSTOM
+
+// ------------------------------------------------------------------------------ presets
+#define WAVESHARE_S3_CAM {                                                          \
+    .i2c_port = 0, .sda = 8, .scl = 7, .i2c_hz = 100000,                            \
+    .i2s_port = 0, .mclk = 10, .bclk = 11, .ws = 12, .dout = 14, .din = 13,         \
+    .mic = BA_CODEC_ES7210, .mic_addr = 0x40, .mic_gain = -1, .mic_slot = 0,        \
+    .spk = BA_CODEC_ES8311, .spk_addr = 0x18,                                       \
+    .amp = {BA_CTL_CH32V003, 0x24, 4, 0}, .power = {BA_CTL_CH32V003, 0x24, 6, 0}}
+#define WAVESHARE_P4_WIFI6 {                                                        \
+    .i2c_port = 0, .sda = 7, .scl = 8, .i2c_hz = 100000,                            \
+    .i2s_port = 0, .mclk = 13, .bclk = 12, .ws = 10, .dout = 9, .din = 11,          \
+    .mic = BA_CODEC_ES8311, .mic_addr = 0x18, .mic_gain = -1, .mic_slot = 0,        \
+    .spk = BA_CODEC_ES8311, .spk_addr = 0x18,                                       \
+    .amp = {BA_CTL_GPIO, 0, 53, 0}, .power = {BA_CTL_NONE, 0, -1, 0}}
+#define LILYGO_T_LORA_PAGER {                                                       \
+    .i2c_port = 0, .sda = 3, .scl = 2, .i2c_hz = 100000,                            \
+    .i2s_port = 0, .mclk = 10, .bclk = 11, .ws = 18, .dout = 45, .din = 17,         \
+    .mic = BA_CODEC_ES8311, .mic_addr = 0x18, .mic_gain = -1, .mic_slot = 0,        \
+    .spk = BA_CODEC_ES8311, .spk_addr = 0x18,                                       \
+    .amp = {BA_CTL_PCA9555, 0x20, 1, 0}, .power = {BA_CTL_NONE, 0, -1, 0}}
+
+// The M5Stack Tab5 (ESP32-P4 + an on-board C6 for WiFi): an ES7210 for the microphone array and
+// an ES8388 for playback, with the amp on a PI4IOE5V6408 pin. (The C6's SDIO pins are a
+// separate, build-time setting: the esp32p4_*_tab5 targets, sdkconfig.babytalk.tab5.)
+#define M5STACK_TAB5 {                                                              \
+    .i2c_port = 0, .sda = 31, .scl = 32, .i2c_hz = 100000,                          \
+    .i2s_port = 0, .mclk = 30, .bclk = 27, .ws = 29, .dout = 26, .din = 28,         \
+    .mic = BA_CODEC_ES7210, .mic_addr = 0x40, .mic_gain = -1, .mic_slot = 0,        \
+    .spk = BA_CODEC_ES8388, .spk_addr = 0x10,                                       \
+    .amp = {BA_CTL_PI4IOE5V6408, 0x43, 1, 0}, .power = {BA_CTL_NONE, 0, -1, 0}}
+
+const board_audio_preset_t board_audio_presets[] = {
+    {"\x10" "waveshare_s3_cam", WAVESHARE_S3_CAM},
+    {"\x12" "waveshare_p4_wifi6", WAVESHARE_P4_WIFI6},
+    {"\x13" "lilygo_t_lora_pager", LILYGO_T_LORA_PAGER},
+    {"\x0c" "m5stack_tab5", M5STACK_TAB5},
+};
+const int board_audio_n_presets = sizeof(board_audio_presets) / sizeof(board_audio_presets[0]);
+
+// until the app configures another: the firmware's default board (Kconfig)
+#if defined(CONFIG_BABYTALK_BOARD_WAVESHARE_P4_WIFI6)
+static board_audio_config_t s_cfg = WAVESHARE_P4_WIFI6;
+#elif defined(CONFIG_BABYTALK_BOARD_LILYGO_T_LORA_PAGER)
+static board_audio_config_t s_cfg = LILYGO_T_LORA_PAGER;
+#elif defined(CONFIG_BABYTALK_BOARD_M5STACK_TAB5)
+static board_audio_config_t s_cfg = M5STACK_TAB5;
+#else
+static board_audio_config_t s_cfg = WAVESHARE_S3_CAM;
+#endif
+
+const board_audio_config_t *board_audio_config(void) { return &s_cfg; }
+
+// ------------------------------------------------------------------------------ checking
+// The audio configuration's (the expander checks are up with the expanders)
+static bool pin_opt(int p, bool out) { return p == -1 || pin_ok(p, out); }
+
+// field numbers: positions in babytalk.erl's tuple (1-based)
+int board_audio_check(const board_audio_config_t *c)
+{
+    const bool mic = c->mic != BA_CODEC_NONE, spk = c->spk != BA_CODEC_NONE;
+    if (c->i2c_port < 0 || c->i2c_port >= SOC_I2C_NUM) return 1;
+    if (!pin_ok(c->sda, true)) return 2;
+    if (!pin_ok(c->scl, true)) return 3;
+    if (c->i2c_hz < 10000 || c->i2c_hz > 1000000) return 4;
+    if (c->i2s_port < 0 || c->i2s_port >= SOC_I2S_NUM) return 5;
+    if (!pin_opt(c->mclk, true)) return 6;
+    if (!pin_ok(c->bclk, true)) return 7;
+    if (!pin_ok(c->ws, true)) return 8;
+    if (spk ? !pin_ok(c->dout, true) : !pin_opt(c->dout, true)) return 9;
+    if (mic ? !pin_ok(c->din, false) : !pin_opt(c->din, false)) return 10;
+    if (c->mic < BA_CODEC_NONE || c->mic > BA_CODEC_ES8311) return 11;  // the ES8388's ADC is not set up
+    if (mic && !addr_ok(c->mic_addr)) return 12;
+    if (c->mic_gain < -1 || c->mic_gain > (c->mic == BA_CODEC_ES7210 ? 14 : 7)) return 13;
+    if (c->mic_slot != 0 && c->mic_slot != 1) return 14;
+    if (c->spk != BA_CODEC_NONE && c->spk != BA_CODEC_ES8311 && c->spk != BA_CODEC_ES8388) return 15;
+    if (spk && !addr_ok(c->spk_addr)) return 16;
+    if (!ctl_ok(&c->amp)) return 17;
+    if (!ctl_ok(&c->power)) return 21;
+    return 0;
+}
+
+// ------------------------------------------------------------------------------ switches
+// The board's own amp and rail (the expanders themselves are up top, shared with
+// board_audio_pin_set). Set a switch on or off; `setup` the first time (the pin's direction)
 static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
 {
     const bool level = on != (c->active_low != 0);
@@ -180,29 +400,12 @@ static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
             if (gpio_config(&g) != ESP_OK) return -1;
         }
         return gpio_set_level(c->pin, level) == ESP_OK ? 0 : -1;
-    case BA_CTL_CH32V003: {
-        i2c_master_dev_handle_t d = dev(c->addr);
-        int i = ch_slot(c->addr);
-        if (i < 0) {  // first use: all eight pins outputs, all low
-            i = s_ch[0].used ? 1 : 0;
-            if (s_ch[i].used || wr(d, 0x02, 0xFF)) return -1;
-            s_ch[i].used = true;
-            s_ch[i].addr = c->addr;
-            s_ch[i].out = 0;
-        }
-        uint8_t v = level ? (s_ch[i].out | (1 << c->pin)) : (s_ch[i].out & ~(1 << c->pin));
-        if (wr(d, 0x03, v)) return -1;
-        s_ch[i].out = v;
-        return 0;
-    }
-    case BA_CTL_PCA9555: {  // output registers 0x02/0x03, direction 0x06/0x07 (0 = output)
-        i2c_master_dev_handle_t d = dev(c->addr);
-        const uint8_t port = c->pin >> 3, bit = 1 << (c->pin & 7);
-        uint8_t v;
-        if (rd(d, 0x02 + port, &v) || wr(d, 0x02 + port, level ? (v | bit) : (v & ~bit))) return -1;
-        if (setup && (rd(d, 0x06 + port, &v) || wr(d, 0x06 + port, v & ~bit))) return -1;
-        return 0;
-    }
+    case BA_CTL_CH32V003:
+        return ch_set(c->addr, c->pin, level);
+    case BA_CTL_PCA9555:
+        return pca_set(c->addr, c->pin, level, setup);
+    case BA_CTL_PI4IOE5V6408:  // any of its eight pins (pi_set)
+        return pi_set(c->addr, c->pin, level);
     default:
         return 0;
     }
@@ -288,31 +491,62 @@ static int es8311_both_init(i2c_master_dev_handle_t d, int gain)
     return 0;
 }
 
+// ES8388 as the speaker's DAC only: stereo, though a board wires one channel to its amp; 16-bit
+// I2S slave, MCLK = 256 x Fs. The ES8388's ADC and line inputs are left powered down (the board
+// this supports, the M5Stack Tab5, has an ES7210 for its microphones). Register order from the
+// ES8388 user guide's "start up playing" sequence, as ESPHome's es8388 component does it.
+static int es8388_dac_init(i2c_master_dev_handle_t d)
+{
+    uint8_t v;
+    if (rd(d, 0x19, &v) || wr(d, 0x19, v | 0x04)) return -1;  // DAC Control 3: mute while setting up
+    static const uint8_t seq[][2] = {
+        {0x08, 0x00},                // Chip Control: 0 = I2S slave (MCLK in, the P4 is master)
+        {0x01, 0x50},                // Chip Control 2: power up the analog block and i bias
+        {0x02, 0x00},                // Chip power management: normal, power up all
+        {0x00, 0x12},                // Chip Control 1: internal reference up, play mode
+        {0x03, 0xFF},                // ADC power: the ADC and line inputs stay off
+        {0x17, 0x18},                // DAC Control 1: I2S, 16-bit
+        {0x18, 0x02},                // DAC Control 2: MCLK / LRCK = 256
+        {0x26, 0x00},                // DAC Control 16: LIN1 / RIN1 to the mixers
+        {0x27, 0x90},                // DAC Control 17: left DAC -> left mixer, 0 dB
+        {0x2A, 0x90},                // DAC Control 20: right DAC -> right mixer, 0 dB
+        {0x2B, 0x80},                // DAC Control 21: the ADC and DAC share the LRCK
+        {0x2D, 0x00},                // DAC Control 23: VROI, 1.5k to the analog outputs
+        {0x1A, 0x00}, {0x1B, 0x00},  // DAC digital volume L / R: 0 dB
+        {0x2E, 0x1E}, {0x2F, 0x1E},  // LOUT1 / ROUT1 volume: 0 dB
+        {0x30, 0x1E}, {0x31, 0x1E},  // LOUT2 / ROUT2 volume: 0 dB (the other output pair)
+    };
+    for (size_t i = 0; i < sizeof(seq) / 2; i++)
+        if (wr(d, seq[i][0], seq[i][1])) return -1;
+    if (wr(d, 0x04, 0x3C)) return -1;  // DAC power: both DACs up, LOUT1/ROUT1 + LOUT2/ROUT2 on
+    if (wr(d, 0x02, 0xF0)) return -1;  // start the state machine
+    vTaskDelay(pdMS_TO_TICKS(1));
+    if (wr(d, 0x02, 0x00)) return -1;
+    if (rd(d, 0x19, &v) || wr(d, 0x19, v & (uint8_t) ~0x04)) return -1;  // unmute (keep the rest)
+    return 0;
+}
+
+// The ES8388's analog output volume register (0x00 = -45 dB, 0x1E = 0 dB, 0x21 = +4.5 dB, in
+// 1.5 dB steps) for BabyTalk's 0..100, where 75 keeps its "0 dB" (as the ES8311's DAC at 75):
+// one ES8388 step every three units.
+static uint8_t es8388_out_volume(int volume)
+{
+    int v = 0x1E + (volume - 75) / 3;
+    return (uint8_t) (v < 0 ? 0 : (v > 0x21 ? 0x21 : v));
+}
+
 // ------------------------------------------------------------------------------ bring-up
 // Negative on failure: -1 the I2C bus, -2 the power rail or amp switch, -3 the mic's codec,
 // -4 the speaker's codec
+static int s_ready;              // board_audio_init has brought the board up
+static i2s_chan_handle_t s_rx;   // the capture channel, between rx_start and rx_stop
+
 int board_audio_init(int mic_gain)
 {
     if (s_ready) return 0;
     const board_audio_config_t *c = &s_cfg;
     if (mic_gain < 0) mic_gain = c->mic_gain;
-    if (!s_bus) {
-        // I2C may be up already (a camera's SCCB, a display, the app): share that bus
-        if (i2c_master_get_bus_handle(c->i2c_port, &s_bus) == ESP_OK) {
-            s_own_bus = false;
-        } else {
-            const i2c_master_bus_config_t bc = {
-                .i2c_port = c->i2c_port, .sda_io_num = c->sda, .scl_io_num = c->scl,
-                .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
-                .flags = {.enable_internal_pullup = true},
-            };
-            if (i2c_new_master_bus(&bc, &s_bus) != ESP_OK) {
-                s_bus = NULL;
-                return -1;
-            }
-            s_own_bus = true;
-        }
-    }
+    if (bus_up(c->i2c_port, c->sda, c->scl, c->i2c_hz)) return -1;
     // the rail up and the amp off (the amp only once I2S is streaming: no turn-on pop)
     const bool rail = c->power.kind != BA_CTL_NONE;
     if (rail && ctl_set(&c->power, true, true)) return -2;
@@ -327,6 +561,7 @@ int board_audio_init(int mic_gain)
         spk_done = c->spk == BA_CODEC_ES8311 && c->spk_addr == c->mic_addr;
     }
     if (c->spk == BA_CODEC_ES8311 && !spk_done && es8311_dac_init(dev(c->spk_addr))) return -4;
+    if (c->spk == BA_CODEC_ES8388 && es8388_dac_init(dev(c->spk_addr))) return -4;
     s_ready = 1;
     ESP_LOGI(TAG, "audio up: I2C %d (SDA %d, SCL %d), I2S %d (MCLK %d, BCLK %d, WS %d, out %d, in %d)",
              c->i2c_port, c->sda, c->scl, c->i2s_port, c->mclk, c->bclk, c->ws, c->dout, c->din);
@@ -344,9 +579,12 @@ void board_audio_configure(const board_audio_config_t *c)
     }
     for (int i = 0; i < s_ndev; i++) i2c_master_bus_rm_device(s_dev[i].h);
     s_ndev = 0;
-    memset(s_ch, 0, sizeof(s_ch));
+    // the expanders' registers survive the bus teardown (only the handles go), so their
+    // shadows do too -- a pin an app drove before a board change stays driven, and reads as
+    // much (s_ch, s_pi)
     if (s_bus && s_own_bus) i2c_del_master_bus(s_bus);
     s_bus = NULL;
+    s_hz = 100000;
     s_ready = 0;
     s_cfg = *c;
 }
@@ -443,7 +681,13 @@ int board_audio_play(const int16_t *mono, int n, int rate, int volume)
     if (!s_ready || s_rx) return -1;  // the port is capturing
     if (s_cfg.spk == BA_CODEC_NONE) return -8;
     volume = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
-    if (wr(dev(s_cfg.spk_addr), 0x32, volume ? (uint8_t) (volume * 256 / 100 - 1) : 0)) return -2;
+    i2c_master_dev_handle_t spk = dev(s_cfg.spk_addr);
+    if (s_cfg.spk == BA_CODEC_ES8388) {
+        const uint8_t v = es8388_out_volume(volume);  // the analog output volume, both pairs
+        if (wr(spk, 0x2E, v) || wr(spk, 0x2F, v) || wr(spk, 0x30, v) || wr(spk, 0x31, v)) return -2;
+    } else if (wr(spk, 0x32, volume ? (uint8_t) (volume * 256 / 100 - 1) : 0)) {
+        return -2;
+    }
     i2s_chan_handle_t tx;
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(s_cfg.i2s_port, I2S_ROLE_MASTER);
     cc.dma_frame_num = 480;

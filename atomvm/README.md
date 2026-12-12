@@ -330,9 +330,12 @@ with a map) and one for the CrowPanel's PDM mic. What they taught us:
 The C side is deliberately small: NIFs start work and report back with **messages**, and the
 supervision, state and policy are Erlang.
 
-- **Nothing blocks a scheduler.** `transcribe/1` returns `{ok, Ref}` at once; inference runs
-  on a FreeRTOS task and the result arrives as `{babytalk, Ref, {ok, Text, Info}}`. AtomVM has
-  no dirty NIFs, and a scheduler must never block for a second.
+- **Nothing blocks a scheduler for long.** `transcribe/1` and `say/2` return `{ok, Ref}` at
+  once; the work runs on a FreeRTOS task and the result arrives as a message. AtomVM has no
+  dirty NIFs, and a scheduler must never block for a second. Three calls do run on the
+  calling scheduler, by design: `phrase/1` and `cache/1` (they open the engine and copy
+  weights: up to a few hundred ms) and `tones/2` (it renders the sound first: milliseconds
+  for a chime, tens for six seconds).
 - **One engine, one audio port.** Transcription and synthesis share one engine; the mic and
   the speaker share one I2S port. A second concurrent call gets `{error, busy}`, so put a
   single owner process in front of them, like the listener.
@@ -417,11 +420,14 @@ Sets the wake phrase every later transcription's `score` is measured against: on
 spellings (binaries or strings; only letters count; up to 32), `[]` to clear. Several spellings of how
 the model tends to hear the phrase work better than one (`../docs/MODELS.md` section 3,
 `export/kws.py`). Returns the number of token sequences they expand to. Opens the engine
-(and so maps the model) if needed.
+(and so maps the model) if needed. Runs on the calling scheduler: the first call after boot
+can take a few hundred ms.
 
 **`cache(Bytes) -> {ok, Cached} | {error, busy | Code}`**
 Keeps up to `Bytes` of model weights in PSRAM (faster than reading them from flash: ~20 ms
 saved per MB per transcription). `0` releases them. Returns the bytes actually cached.
+Copies the weights on the calling scheduler, which takes a few hundred ms: call it once at
+start, not in the middle of a conversation.
 
 #### Microphone
 
@@ -485,7 +491,8 @@ from `say` already peaks at 77% of full scale, so much above ~80 it clips. The a
 only while playing. `{error, busy}` while listening.
 
 **`tones(Notes, Volume) -> {ok, Ref} | {error, busy | no_memory}`**
-Plays notes made on the board (chimes, cues); same messages and rules as `play/3`. Each note
+Plays notes made on the board (chimes, cues); same messages and rules as `play/3`. The PCM
+is rendered on the calling scheduler before playback starts. Each note
 is `{Hz, Ms}`, `{Hz, Ms, Level}` or `{Hz, Ms, Level, Shape}`: Hz 0..8000 (0 = a rest), Ms 1..6000,
 Level 0..100 (of the note's full loudness; default 100), Shape `flat` (steady, 8 ms edges;
 the default) or `bloop` (a soft rise then a natural fall, the pitch settling slightly: for

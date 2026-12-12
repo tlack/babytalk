@@ -220,6 +220,7 @@ reserve_at_boot(On) when is_boolean(On) ->
 %% are whatever that driver set.
 %%
 %% audio_config/1 releases the old pins, brings the new board up and waits for it: ok, or
+%% an error (then the previous board is in force again). The errors:
 %%   {error, busy}                    the mic or speaker is in use (stop listening first)
 %%   {error, {bad_value, Where}}      Where is [Section, Key] (e.g. [i2s, din]): not a valid
 %%                                    pin/value on this chip; or [Section]: not a map (`none`

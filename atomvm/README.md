@@ -272,6 +272,9 @@ so a wrong pin or address shows immediately:
 | `{error, timeout}` | no answer from the audio task in 5 s |
 | `{error, custom_board}` | this firmware has its own C driver (below) |
 
+A configuration that doesn't come up is not kept: the board in force stays what it was
+(brought back up if it was up), and only the error is reported.
+
 In an OTP app, put the board in the listener's options instead (`audio => ...`, see
 [`babytalk_listener`](#babytalk_listener--babytalklistener)); it's applied before the listener first listens,
 and a failure stops the listener with `{audio_config, Reason}`.

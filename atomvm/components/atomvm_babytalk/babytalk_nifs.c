@@ -404,9 +404,7 @@ static void audio_task(void *arg)
         const uint64_t ref = s_aj.ref;
 #ifndef CONFIG_BABYTALK_BOARD_CUSTOM
         if (s_aj.kind == AUDIO_CONFIG) {
-            board_audio_configure(&s_aj.cfg);
-            int rc = board_audio_init(MIC_GAIN);  // bring it up now: a wrong pin or address shows at once
-            if (rc) ESP_LOGW(TAG, "audio board: init failed (%d)", rc);
+            int rc = board_audio_configure(&s_aj.cfg);  // brought up now: a wrong pin or address shows at once
             atomic_store(&s_audio_claimed, 0);
             if (rc) send_audio(pid, ref, A_BABYTALK_AUDIO, TUPLE_SIZE(2), fill_error, &rc);
             else send_audio(pid, ref, A_BABYTALK_AUDIO, 0, fill_atom, (void *) "\x02" "ok");

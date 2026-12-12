@@ -333,7 +333,9 @@ int board_audio_init(int mic_gain)
     return 0;
 }
 
-void board_audio_configure(const board_audio_config_t *c)
+// Take the board in force down: the port freed, the amp and the rail off, the pins and the bus
+// given back. The configuration (s_cfg) stays.
+static void release(void)
 {
     board_audio_rx_stop();
     if (s_bus) {  // (only if we brought it up) amp and rail off, the pins and the bus given back
@@ -348,7 +350,28 @@ void board_audio_configure(const board_audio_config_t *c)
     if (s_bus && s_own_bus) i2c_del_master_bus(s_bus);
     s_bus = NULL;
     s_ready = 0;
+}
+
+// Take the board in force down, adopt `c` and bring it up at once. If `c` doesn't come up
+// (negative, board_audio_init's codes) nothing of it stays: it is taken down again and the
+// previous configuration is back in force, and up again if it was up.
+int board_audio_configure(const board_audio_config_t *c)
+{
+    const board_audio_config_t old = s_cfg;
+    const bool was_up = s_ready != 0;
+    release();
     s_cfg = *c;
+    int rc = board_audio_init(-1);
+    if (rc) {
+        ESP_LOGW(TAG, "the new board didn't come up (%d): back to the previous one", rc);
+        release();  // whatever of it was switched on: a rail, a bus, its pins
+        s_cfg = old;
+        if (was_up && board_audio_init(-1)) {
+            ESP_LOGE(TAG, "the previous board no longer comes up either: audio is down");
+            release();  // its pins too: the next listen or play tries it again from the start
+        }
+    }
+    return rc;
 }
 
 // ------------------------------------------------------------------------------ I2S

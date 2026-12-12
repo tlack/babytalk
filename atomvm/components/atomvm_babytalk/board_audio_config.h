@@ -53,9 +53,11 @@ const board_audio_config_t *board_audio_config(void);
 // order of the Erlang tuple (babytalk.erl, audio_to_tuple/1).
 int board_audio_check(const board_audio_config_t *c);
 
-// Release the pins and chips (if up) and adopt `c`; the next board_audio_init() brings the
-// new board up. Same thread rules as board_audio.h (BabyTalk's audio task only).
-void board_audio_configure(const board_audio_config_t *c);
+// Release the pins and chips (if up), adopt `c` and bring the new board up. 0: it's up. If it
+// doesn't come up, negative (board_audio_init's codes) and nothing of it stays: the previous
+// configuration is in force again, and up again if it was. Same thread rules as board_audio.h
+// (BabyTalk's audio task only).
+int board_audio_configure(const board_audio_config_t *c);
 
 #ifdef __cplusplus
 }

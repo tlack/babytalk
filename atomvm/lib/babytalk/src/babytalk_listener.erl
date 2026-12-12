@@ -186,8 +186,9 @@ handle_info({babytalk_play, Ref, Result}, #st{out_ref = {play, Ref, Item}} = St)
     {noreply, pump(St#st{out_ref = none})};
 handle_info(retry_output, St) ->
     {noreply, pump(St)};
-%% no reply came after a command: chime and listen again
-handle_info({resume, Token}, #st{resume = Token, awaiting_reply = true, out = [], out_ref = none} = St) ->
+%% no reply came after a command: chime and listen again -- once what the app has playing or
+%% queued (a chime of its own, longer than reply_ms) has finished, not instead of it
+handle_info({resume, Token}, #st{resume = Token, awaiting_reply = true} = St) ->
     {noreply, output([cue(ready)], wake, St#st{awaiting_reply = false})};
 handle_info(_Stale, St) ->
     {noreply, St}.

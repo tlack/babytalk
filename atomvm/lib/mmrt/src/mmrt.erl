@@ -11,7 +11,7 @@
 %% matvec/matmul use the SIMD unit when the accumulators provably fit its 20-bit lanes
 %% (MaxRowL1 * max|x| < 2^19) and an exact C path otherwise: the results are identical.
 %% Calls run on the calling scheduler, so each one is capped at 4M multiply-adds (a few
-%% ms); bigger calls raise too_big -- split the work.
+%% ms; for top_k that is N x K); bigger calls raise too_big -- split the work.
 -module(mmrt).
 -export([pack/3, matvec/2, matvec/3, matmul/3, dot/2, add/2, relu/1, requant/2,
          argmax/1, top_k/2, to_int4/1, from_int4/1]).
@@ -40,7 +40,8 @@ matvec(_M, _X, _Shift) -> erlang:nif_error(undefined).
 -spec matmul(matrix(), int8(), integer()) -> int8().
 matmul(_M, _X, _Shift) -> erlang:nif_error(undefined).
 
-%% Exact dot product of two vectors of the same length (any element types).
+%% Exact dot product of two vectors of the same length (any element types). With int32
+%% elements the sum is kept in 64 bits and saturates there rather than wrapping.
 -spec dot(vec(), vec()) -> integer().
 dot(_A, _B) -> erlang:nif_error(undefined).
 
@@ -59,7 +60,8 @@ requant(_V, _Shift) -> erlang:nif_error(undefined).
 -spec argmax(vec()) -> non_neg_integer().
 argmax(_V) -> erlang:nif_error(undefined).
 
-%% The K largest elements as [{Index, Value}], largest first, ties by lower index.
+%% The K largest elements as [{Index, Value}], largest first, ties by lower index. (K is at
+%% most 4096; N x K over the cap raises too_big.)
 -spec top_k(vec(), non_neg_integer()) -> [{non_neg_integer(), integer()}].
 top_k(_V, _K) -> erlang:nif_error(undefined).
 

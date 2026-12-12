@@ -612,19 +612,19 @@ small networks, similarity search, filters.
 | `matvec(M, {int8, X})` | `{int32, _}`: Rows exact accumulators |
 | `matvec(M, {int8, X}, Shift)` | `{int8, _}`: sat8(round_half_up(acc >> Shift)); a negative Shift multiplies by 2^-Shift |
 | `matmul(M, {int8, Frames}, Shift)` | `Frames` holds T rows of Cols; the result T rows of Rows, each as `matvec/3`. Weights load once for all T rows: much faster than T `matvec` calls |
-| `dot(A, B)` | the exact dot product of two vectors of the same length, any element types |
+| `dot(A, B)` | the exact dot product of two vectors of the same length, any element types (with int32 elements the sum saturates at the 64-bit limit) |
 | `add(A, B)` | saturating elementwise sum, both int8 or both int32 |
 | `relu(V)` | int8 or int32 |
 | `requant({int32, _}, Shift)` | `{int8, _}`: sat8(round_half_up(V >> Shift)) |
 | `argmax(V)` | the 0-based index of the first largest element |
-| `top_k(V, K)` | the K largest as `[{Index, Value}]`, largest first, ties by lower index |
+| `top_k(V, K)` | the K largest as `[{Index, Value}]`, largest first, ties by lower index (K at most 4096) |
 | `to_int4({int8, _})` / `from_int4({int4, _})` | conversions (clamped to -8..7; an odd-length int4 vector gains a trailing 0) |
 
 `matvec`/`matmul` use the SIMD unit when the accumulators provably fit its 20-bit lanes
 (`MaxRowL1 x max|x| < 2^19`; on the P4 also `Shift <= 13`) and an exact path otherwise (on
 the P4, row dot products on its vector unit): the results are identical either way. Calls run
 on the calling scheduler, so each is capped at 4M multiply-adds (a few ms): above that they
-raise `too_big`; split the work.
+raise `too_big`; split the work. For `top_k` the cap is on N x K.
 
 ```erlang
 W = mmrt:pack({int8, Weights}, 64, 256),        % 64 outputs x 256 inputs

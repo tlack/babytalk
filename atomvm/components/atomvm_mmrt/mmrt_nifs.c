@@ -330,9 +330,10 @@ static term do_matmul(Context *ctx, term mt, term xt, bool to_int32, avm_int_t s
     const size_t yb = to_int32 ? (size_t) m.rows * 4 : (size_t) T * (pie ? m.npad : m.rows);
     int8_t *xs = scratch(xb, true), *ws = scratch(wb, true), *ys = scratch(yb, false);
 #ifdef MMRT_S3
-    uint32_t *tab = m.fmt == M_CB4 ? malloc(1024) : NULL;
+    uint32_t *tab = m.fmt == M_CB4 ? (uint32_t *) scratch(1024, true) : NULL;
 #else
-    uint32_t *tab = m.fmt == M_CB4 ? malloc(MMRT_CB4_SCRATCH) : NULL;  // the pair tables (load_group)
+    // the pair tables (load_group); internal RAM like the other scratch, whatever malloc's rule
+    uint32_t *tab = m.fmt == M_CB4 ? (uint32_t *) scratch(MMRT_CB4_SCRATCH, true) : NULL;
 #endif
     if (!xs || !ws || !ys || (m.fmt == M_CB4 && !tab)) {
         heap_caps_free(xs);

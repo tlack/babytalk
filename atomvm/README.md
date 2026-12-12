@@ -422,6 +422,10 @@ One listener at a time, and not while the speaker plays. The first 200 ms after 
 are discarded (the ADC settling). The stream can't outlive its owner: if the listening
 process dies, the stream ends at the next chunk and the mic is released.
 
+The chunks are binaries in PSRAM (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` in
+`sdkconfig.babytalk`): the seconds of audio a listener holds while it waits for the wake
+phrase (4 s by default: 128 KB) don't come out of internal RAM, which WiFi and TLS need.
+
 **`stop_listening(Ref) -> ok`**, **`stop_listening()`**
 Ends a stream after the current chunk. Wait for `stopped` before playing: the port is
 free only then. `stop_listening(Ref)`, with the `Ref` `listen/1` returned, ends that stream
@@ -722,8 +726,9 @@ for us, roughly in order of payoff:
   (from 16 and 10) gave the Pager 17 KB back, enough for the mic's DMA buffers.
 - Software AES for TLS (`CONFIG_MBEDTLS_HARDWARE_AES` off): hardware AES wants an internal
   DMA buffer for every TLS record, and fails when RAM is tight.
-- `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` (from 4096), so Erlang heaps and display widgets go
-  to PSRAM; display frame buffers in PSRAM.
+- `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` (what `sdkconfig.babytalk` sets; ESP-IDF's default is
+  4096): a `malloc` above 256 bytes goes straight to PSRAM, so Erlang heaps, binaries and display
+  widgets live there; display frame buffers in PSRAM.
 - `CONFIG_BABYTALK_RESERVE_AT_BOOT=n`, and let the app opt in with `reserve_at_boot/1` (the
   Pager has a setting for it).
 - On a board with a screen, `CONFIG_BABYTALK_YIELD=y` and `babytalk_listener:hold/2` while
@@ -775,7 +780,8 @@ Apps that use WiFi need `gen_wifi_creds.sh <app dir>`, which writes a git-ignore
   84 KB arena shares the engine's internal SRAM pool with transcription. Playback: 0 DMA
   underruns.
 - **Internal RAM**: 116 KB free at start (after the engines' 84.5 KB pool is reserved), 42 KB
-  after WiFi joins, ~31 KB during inference.
+  after WiFi joins, ~31 KB during inference (measured before `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`
+  was lowered to 256).
 
 **Waveshare ESP32-P4-WIFI6** (360 MHz, PSRAM at 200 MHz): MMRT 256x256 int8 matvec 246 us
 (267 MMAC/s), matmul with 16 rows 1640 MMAC/s, int4 564 MMAC/s, 26/26 test vectors; 2 s of

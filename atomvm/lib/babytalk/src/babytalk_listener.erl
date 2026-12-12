@@ -264,7 +264,10 @@ enter(wake, #st{phrase = Spellings} = St) when Spellings =/= none ->
 enter({message, Kind, Fixed}, St) ->
     listen(message, St#st{msg_kind = Kind, msg_fixed = Fixed});
 enter(wake, St) ->
-    listen(wake, St).
+    listen(wake, St);
+%% a say or a chime during the message: back to recording it (the part before is dropped)
+enter(message, St) ->
+    listen(message, St).
 
 listen(Phase, #st{opts = #{chunk_ms := C}} = St) ->
     case babytalk:listen(C) of

@@ -49,8 +49,11 @@
 %% times the noise floor, and at least vad_min, 200 RMS).
 %%
 %% The listener traps exits, so when its owner goes (a supervisor shutting down, a crash) its
-%% terminate/2 still runs and the mic is released; otherwise the stream would keep the audio
-%% claimed and the next listener would get {error, busy} forever.
+%% terminate/2 still runs and stops the listener's own stream, by its Ref (never another
+%% process's). Should someone stop it from outside anyway (babytalk:stop_listening/0 from
+%% another process), the listener gets `stopped` while it believes the mic is open: it exits
+%% {mic, stopped} then, so that its supervisor restarts it with the mic, rather than sitting
+%% deaf.
 -module(babytalk_listener).
 -behaviour(gen_server).
 -export([start_link/1, start_link/2, stop/1, say/2, chime/2, chime/3, ask/3, wake_on/2, hold/2, sentences/1]).
@@ -159,6 +162,8 @@ handle_info({babytalk_mic, Ref, Pcm}, #st{mic = {stopping, Ref}} = St) when is_b
     {noreply, St};
 handle_info({babytalk_mic, Ref, stopped}, #st{mic = {stopping, Ref}} = St) ->
     {noreply, pump(St#st{mic = none})};
+handle_info({babytalk_mic, Ref, stopped}, #st{mic = {on, Ref}}) ->
+    exit({mic, stopped});                               % stopped from outside: start over, mic and all
 handle_info({babytalk_mic, _Ref, {error, E}}, _St) ->
     exit({mic, E});
 %% ---- transcriptions
@@ -207,8 +212,14 @@ handle_info({resume, Token}, #st{resume = Token, awaiting_reply = true} = St) ->
 handle_info(_Stale, St) ->
     {noreply, St}.
 
-terminate(_Reason, _St) ->
-    babytalk:stop_listening().
+%% Our stream, if one is running or still stopping, ends here (by its Ref: never another
+%% process's). One that outlives us anyway is ended by the NIF, once it finds us gone.
+terminate(_Reason, #st{mic = M}) ->
+    case M of
+        {on, Ref} -> babytalk:stop_listening(Ref);
+        {stopping, Ref} -> babytalk:stop_listening(Ref);
+        none -> ok
+    end.
 
 %% ---------------------------------------------------------------------------- output queue
 
@@ -246,7 +257,7 @@ output(Items, Then, St) ->
 output1(Items, Then, #st{out = Out} = St) ->
     St2 = St#st{out = Out ++ Items, then = Then, phase = idle},
     case St2#st.mic of
-        {on, Ref} -> ok = babytalk:stop_listening(), St2#st{mic = {stopping, Ref}};
+        {on, Ref} -> ok = babytalk:stop_listening(Ref), St2#st{mic = {stopping, Ref}};
         {stopping, _} -> St2;
         none -> pump(St2)
     end.

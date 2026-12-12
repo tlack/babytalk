@@ -5,9 +5,11 @@
 //       then the caller gets {babytalk, Ref, {ok, Text, Info} | {error, Code}}
 //   babytalk:listen_nif(ChunkMs) -> {ok, Ref} | {error, busy}
 //       then {babytalk_mic, Ref, Pcm16Mono} every ChunkMs (the board's mic, 16 kHz, gapless)
-//       until stop_listening(), then {babytalk_mic, Ref, stopped}; or {babytalk_mic, Ref, {error, Code}};
-//       or, with no last message, when the listening process is gone (checked before each chunk)
-//   babytalk:stop_listening() -> ok
+//       until stop_listening() or stop_listening(Ref), then {babytalk_mic, Ref, stopped};
+//       or {babytalk_mic, Ref, {error, Code}}; or, with no last message, when the listening process
+//       is gone (checked before each chunk)
+//   babytalk:stop_listening() -> ok               ends whoever's stream is running
+//   babytalk:stop_listening_nif(Ref) -> ok        ends the stream Ref only (another's: nothing)
 //   babytalk:play_nif(Pcm16Mono, Rate, Volume) -> {ok, Ref} | {error, busy}
 //       then {babytalk_play, Ref, done | {error, Code}} (the board's speaker)
 //   babytalk:tones_nif([{Hz, Ms [, Level [, flat | bloop]]}], Volume) -> {ok, Ref} | {error, busy}   (same messages as play)
@@ -284,7 +286,8 @@ static void worker(void *arg)
 enum { AUDIO_LISTEN, AUDIO_PLAY, AUDIO_CONFIG };
 static SemaphoreHandle_t s_audio_go;
 static atomic_int s_audio_claimed;
-static atomic_int s_mic_on;  // 1 while a listener wants chunks
+static atomic_uint s_mic_on;  // 0 while nobody wants chunks; else the number of the stream that does
+static atomic_uint s_mic_streams;  // streams so far: where s_mic_on's numbers come from
 static struct {
     int kind;
     int32_t pid;
@@ -343,6 +346,14 @@ static term fill_chunk(Heap *h, void *arg)
 }
 
 static const char *const A_DONE = "\x04" "done";
+
+// The number of the next stream: never 0 (that means nobody). stop_listening(Ref) ends only
+// the stream it names, and tells streams apart by this number, so two must not share one.
+static unsigned next_stream(void)
+{
+    unsigned n = atomic_fetch_add(&s_mic_streams, 1u) + 1u;
+    return n ? n : atomic_fetch_add(&s_mic_streams, 1u) + 1u;
+}
 
 static void audio_task(void *arg)
 {
@@ -447,7 +458,7 @@ static term nif_listen(Context *ctx, int argc, term argv[])
     const uint64_t ref = globalcontext_get_ref_ticks(ctx->global);
     s_aj.ref = ref;
     s_aj.frames = (int) ms * 16;
-    atomic_store(&s_mic_on, 1);
+    atomic_store(&s_mic_on, next_stream());  // publishes the job: s_aj is the audio task's to read now
     xSemaphoreGive(s_audio_go);
     term t = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(t, 0, OK_ATOM);
@@ -606,13 +617,28 @@ static term nif_say(Context *ctx, int argc, term argv[])
     return submit(ctx, &j);
 }
 
-// stop_listening() -> ok: the current chunk finishes, then {babytalk_mic, Ref, stopped}
+// stop_listening() -> ok: whoever is listening gets {babytalk_mic, Ref, stopped} after its current chunk
 static term nif_stop_listening(Context *ctx, int argc, term argv[])
 {
     UNUSED(ctx);
     UNUSED(argc);
     UNUSED(argv);
-    atomic_store(&s_mic_on, 0);
+    atomic_store(&s_mic_on, 0u);
+    return OK_ATOM;
+}
+
+// stop_listening(Ref) -> ok: the same, for the stream Ref only. While s_mic_on holds a stream's
+// number, s_aj.ref is that stream's Ref (the audio claim is released, and so s_aj is next
+// written, only after the number is cleared). So if the number is still the one read under
+// that Ref, the stream it names is the one running: clear it. If that stream has ended
+// meanwhile and another has started, the comparison fails, and the other's goes on.
+static term nif_stop_listening_ref(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_reference);
+    unsigned on = atomic_load(&s_mic_on);
+    if (on && s_aj.ref == term_to_ref_ticks(argv[0])) atomic_compare_exchange_strong(&s_mic_on, &on, 0u);
     return OK_ATOM;
 }
 
@@ -863,6 +889,7 @@ NIF(tones, nif_tones);
 NIF(rms, nif_rms);
 NIF(say, nif_say);
 NIF(stop_listening, nif_stop_listening);
+NIF(stop_listening_ref, nif_stop_listening_ref);
 NIF(phrase, nif_phrase);
 NIF(cache, nif_cache);
 NIF(info, nif_info);
@@ -877,7 +904,8 @@ static const struct {
 } NIFS[] = {
     {"transcribe_nif/1", &transcribe_nif}, {"listen_nif/1", &listen_nif}, {"play_nif/3", &play_nif},
     {"tones_nif/2", &tones_nif}, {"rms/1", &rms_nif}, {"say_nif/2", &say_nif},
-    {"stop_listening/0", &stop_listening_nif}, {"phrase/1", &phrase_nif}, {"cache/1", &cache_nif},
+    {"stop_listening/0", &stop_listening_nif}, {"stop_listening_nif/1", &stop_listening_ref_nif},
+    {"phrase/1", &phrase_nif}, {"cache/1", &cache_nif},
     {"info/0", &info_nif}, {"heap_info/0", &heap_info_nif},
     {"audio_config_nif/1", &audio_config_nif}, {"audio_current_nif/0", &audio_current_nif},
     {"audio_presets_nif/0", &audio_presets_nif},

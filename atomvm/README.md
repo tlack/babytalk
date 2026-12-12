@@ -133,7 +133,7 @@ end
 receive do
   {:babytalk_mic, ^ref, chunk} -> IO.puts("level #{BabyTalk.rms(chunk)}")
 end
-BabyTalk.stop_listening()
+BabyTalk.stop_listening(ref)
 
 # A chime: {Hz, ms} notes, volume 70
 {:ok, ref} = BabyTalk.tones([{587, 90}, {0, 30}, {880, 140}], 70)
@@ -342,7 +342,9 @@ listen_demo_sup (one_for_all)
 
 Put the listener under a supervisor: if the mic fails it crashes, and the restart re-opens
 everything. It traps exits, so its `terminate/2` releases the mic even when its supervisor
-shuts it down. A wake phrase that can't be installed (`{phrase_error, Code}`: no model, or
+shuts it down (it stops its own stream by its `Ref`, never another process's). If another
+process stops that stream from under it (`stop_listening()`), the listener exits
+`{mic, stopped}` instead of sitting deaf. A wake phrase that can't be installed (`{phrase_error, Code}`: no model, or
 an unreadable one) or a mic that can't be opened (`{listen_error, Code}`) is reported rather
 than crashed on, and the listener waits for the app.
 
@@ -413,16 +415,18 @@ transcriptions keep running:
 | Message | When |
 |---|---|
 | `{babytalk_mic, Ref, Pcm}` | every `ChunkMs` |
-| `{babytalk_mic, Ref, stopped}` | after `stop_listening/0` (the last message) |
+| `{babytalk_mic, Ref, stopped}` | after `stop_listening(Ref)` (the last message) |
 | `{babytalk_mic, Ref, {error, Code}}` | a capture failure (also the last message) |
 
 One listener at a time, and not while the speaker plays. The first 200 ms after starting
 are discarded (the ADC settling). The stream can't outlive its owner: if the listening
 process dies, the stream ends at the next chunk and the mic is released.
 
-**`stop_listening() -> ok`**
-Ends the stream after the current chunk. Wait for `stopped` before playing: the port is
-free only then.
+**`stop_listening(Ref) -> ok`**, **`stop_listening()`**
+Ends a stream after the current chunk. Wait for `stopped` before playing: the port is
+free only then. `stop_listening(Ref)`, with the `Ref` `listen/1` returned, ends that stream
+only (another process's, or one that has already ended: nothing happens). `stop_listening()`
+ends whoever's stream is running: for code that holds no `Ref` (a supervisor, a shell).
 
 **`record(Secs) -> {ok, Pcm} | {error, busy | timeout | term()}`**
 Records `Secs` seconds (a number) and returns the PCM; `listen` + `stop_listening`

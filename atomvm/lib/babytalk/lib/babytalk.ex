@@ -11,6 +11,7 @@ defmodule BabyTalk do
   defdelegate transcribe_sync(pcm, timeout), to: :babytalk
   defdelegate listen(chunk_ms), to: :babytalk
   defdelegate stop_listening(), to: :babytalk
+  defdelegate stop_listening(ref), to: :babytalk
   defdelegate record(secs), to: :babytalk
   defdelegate say(text), to: :babytalk
   defdelegate say(text, opts), to: :babytalk

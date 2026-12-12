@@ -5,13 +5,13 @@
 %% 0.2 s per second of audio and runs on its own task, so transcribe/1 returns at once and
 %% the result arrives as a message. One transcription at a time: others get {error, busy}.
 -module(babytalk).
--export([transcribe/1, transcribe_sync/2, listen/1, stop_listening/0, record/1,
+-export([transcribe/1, transcribe_sync/2, listen/1, stop_listening/0, stop_listening/1, record/1,
          say/1, say/2, say_sync/2, say_sync/3, play/2, play/3, tones/2, rms/1, speak/1, speak/2,
          phrase/1, cache/1, info/0, heap_info/0, reserve_at_boot/1,
          audio_config/0, audio_config/1, audio_preset/1, audio_presets/0]).
 %% AtomVM binds NIFs only to external calls (Module:Fun), so NIFs wrapped here are exported
 %% and called as ?MODULE:name_nif(...).
--export([transcribe_nif/1, listen_nif/1, say_nif/2, play_nif/3, tones_nif/2,
+-export([transcribe_nif/1, listen_nif/1, say_nif/2, play_nif/3, tones_nif/2, stop_listening_nif/1,
          audio_config_nif/1, audio_current_nif/0, audio_presets_nif/0]).
 
 -type info() :: [{score, float() | undefined} | {span, {integer(), integer()}} | {frames, integer()}
@@ -41,7 +41,7 @@ transcribe_nif(_Pcm) -> erlang:nif_error(undefined).
 %% Stream the board's microphone (see audio_config/1) to the caller, gapless, in
 %% ChunkMs pieces of 16 kHz mono PCM, while transcriptions keep running:
 %%   {babytalk_mic, Ref, Pcm}               every ChunkMs
-%%   {babytalk_mic, Ref, stopped}           after stop_listening/0 (the last message)
+%%   {babytalk_mic, Ref, stopped}           after stop_listening/1 (the last message)
 %%   {babytalk_mic, Ref, {error, Code}}     on a capture failure (also the last message)
 %% One listener at a time: others get {error, busy}. The stream can't outlive its owner: if the
 %% listening process dies, it ends at the next chunk and the mic is released.
@@ -49,6 +49,15 @@ transcribe_nif(_Pcm) -> erlang:nif_error(undefined).
 listen(ChunkMs) -> ?MODULE:listen_nif(ChunkMs).
 
 listen_nif(_ChunkMs) -> erlang:nif_error(undefined).
+
+%% End a stream after its current chunk (the owner then gets `stopped`). stop_listening(Ref),
+%% with the Ref listen/1 returned, ends that stream only: another process's, or one already
+%% ended, is left alone. stop_listening() ends whoever's stream is running: for a process that
+%% holds no Ref (a shell, a supervisor); anything that has one should use it.
+-spec stop_listening(reference()) -> ok.
+stop_listening(Ref) -> ?MODULE:stop_listening_nif(Ref).
+
+stop_listening_nif(_Ref) -> erlang:nif_error(undefined).
 
 -spec stop_listening() -> ok.
 stop_listening() -> erlang:nif_error(undefined).
@@ -63,7 +72,7 @@ record(Secs) ->
     end.
 
 collect(Ref, Want, Have, Acc) when Have >= Want ->
-    ok = ?MODULE:stop_listening(),
+    ok = ?MODULE:stop_listening(Ref),
     drain(Ref),
     <<Pcm:Want/binary, _/binary>> = iolist_to_binary(lists:reverse(Acc)),
     {ok, Pcm};
@@ -71,7 +80,7 @@ collect(Ref, Want, Have, Acc) ->
     receive
         {babytalk_mic, Ref, Pcm} when is_binary(Pcm) -> collect(Ref, Want, Have + byte_size(Pcm), [Pcm | Acc]);
         {babytalk_mic, Ref, Other} -> {error, Other}
-    after 5000 -> ok = ?MODULE:stop_listening(), {error, timeout}
+    after 5000 -> ok = ?MODULE:stop_listening(Ref), {error, timeout}
     end.
 
 %% up to the stream's last message

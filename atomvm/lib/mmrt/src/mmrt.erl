@@ -7,6 +7,11 @@
 %%   {int8_m16 | cb4_m16, Rows, Cols, MaxRowL1, Bin}
 %%                  a matrix packed by pack/3 for the SIMD kernel. Pack once, reuse. Bin is
 %%                  an ordinary binary: keep it, send it, or build it on the host.
+%%                  MaxRowL1 is the largest row sum of absolute weights, max_r sum_c |W[r][c]|,
+%%                  which pack/3 computes. A tuple built elsewhere has to carry it, and it
+%%                  must not be too small: it is what decides that the SIMD kernel's
+%%                  accumulators hold the result. Too small a value isn't detected and gives
+%%                  wrong results; too large only costs speed (the exact path runs instead).
 %%
 %% matvec/matmul use the SIMD unit when the accumulators provably fit its 20-bit lanes
 %% (MaxRowL1 * max|x| < 2^19) and an exact C path otherwise: the results are identical.

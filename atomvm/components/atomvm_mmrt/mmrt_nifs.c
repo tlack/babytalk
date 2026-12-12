@@ -140,6 +140,10 @@ static bool get_mat(Context *ctx, term t, mat_t *m)
         || !term_is_any_integer(term_get_tuple_element(t, 3)) || !term_is_binary(bin)) {
         return false;
     }
+    // maxl1 is taken as given: it is what do_matmul decides the SIMD kernel on, and the
+    // truth of it can't be had for less than a pass over the weights. pack/3 computes it; a
+    // tuple built elsewhere has to carry a true bound (too large costs speed, too little is
+    // a wrong result).
     int64_t l1_64 = term_maybe_unbox_int64(term_get_tuple_element(t, 3));
     if (l1_64 < 0 || l1_64 > INT32_MAX) return false;
     l1 = (avm_int_t) l1_64;

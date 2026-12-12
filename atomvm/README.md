@@ -604,7 +604,7 @@ small networks, similarity search, filters.
 | `{int8, Bin}` | one signed byte per element |
 | `{int4, Bin}` | signed nibbles (-8..7), low nibble first, two per byte |
 | `{int32, Bin}` | little-endian int32 (accumulators) |
-| `{int8_m16 \| cb4_m16, Rows, Cols, MaxRowL1, Bin}` | a matrix packed by `pack/3` for the SIMD kernel, padded to multiples of 16. `Bin` is an ordinary binary: keep it, send it, or build it on the host |
+| `{int8_m16 \| cb4_m16, Rows, Cols, MaxRowL1, Bin}` | a matrix packed by `pack/3` for the SIMD kernel, padded to multiples of 16. `Bin` is an ordinary binary: keep it, send it, or build it on the host. `MaxRowL1` is the largest row sum of absolute weights, `max_r sum_c \|W[r][c]\|` (below) |
 
 | Call | Result |
 |---|---|
@@ -619,6 +619,13 @@ small networks, similarity search, filters.
 | `argmax(V)` | the 0-based index of the first largest element |
 | `top_k(V, K)` | the K largest as `[{Index, Value}]`, largest first, ties by lower index (K at most 4096) |
 | `to_int4({int8, _})` / `from_int4({int4, _})` | conversions (clamped to -8..7; an odd-length int4 vector gains a trailing 0) |
+
+**`MaxRowL1` is trusted.** `pack/3` computes it and it can't be checked afterwards without
+reading the whole matrix, so a matrix tuple built somewhere else (on the host, as
+`apps/mmrt_test/gen_vectors.py` does) has to carry the true value: the largest, over rows,
+of the sum of a row's weights in absolute value. It decides that the SIMD kernel's
+accumulators hold the result. One that is too small isn't detected: the kernel overflows and
+the result is wrong, with no error. One that is too large only costs speed.
 
 `matvec`/`matmul` use the SIMD unit when the accumulators provably fit its 20-bit lanes
 (`MaxRowL1 x max|x| < 2^19`; on the P4 also `Shift <= 13`) and an exact path otherwise (on

@@ -159,7 +159,10 @@ static term prop(Heap *h, term key, term val, term tail)
     return term_list_prepend(t, tail, h);
 }
 
-// {babytalk, Ref, Result} to the job's owner; the message is copied, then the heap freed
+// {babytalk, Ref, Result} to the job's owner; the message is copied, then the heap freed.
+// Heaps are always freed with memory_destroy_heap_from_task here: this runs on a task, not a
+// scheduler, and the plain memory_destroy_heap would decrement refc binaries itself (under
+// the refc list's write lock, contending with the schedulers) instead of queueing that for one.
 static void send_msg(const job_t *j, Heap *heap, term result)
 {
     GlobalContext *g = s_glb;
@@ -168,7 +171,7 @@ static void send_msg(const job_t *j, Heap *heap, term result)
     term_put_tuple_element(msg, 1, term_from_ref_ticks(j->ref, heap));
     term_put_tuple_element(msg, 2, result);
     globalcontext_send_message_from_task(g, j->pid, NormalMessage, msg);
-    memory_destroy_heap(heap, g);
+    memory_destroy_heap_from_task(heap, g);
 }
 #define MSG_WORDS (TUPLE_SIZE(3) + REF_WORDS)
 
@@ -314,7 +317,7 @@ static void send_audio(int32_t pid, uint64_t ref, const char *tag, size_t extra_
     }
     term payload = fill(&heap, arg);
     if (term_is_invalid_term(payload)) {
-        memory_destroy_heap(&heap, g);
+        memory_destroy_heap_from_task(&heap, g);
         return;
     }
     term msg = term_alloc_tuple(3, &heap);
@@ -322,7 +325,7 @@ static void send_audio(int32_t pid, uint64_t ref, const char *tag, size_t extra_
     term_put_tuple_element(msg, 1, term_from_ref_ticks(ref, &heap));
     term_put_tuple_element(msg, 2, payload);
     globalcontext_send_message_from_task(g, pid, NormalMessage, msg);
-    memory_destroy_heap(&heap, g);
+    memory_destroy_heap_from_task(&heap, g);
 }
 
 static term fill_atom(Heap *h, void *arg)

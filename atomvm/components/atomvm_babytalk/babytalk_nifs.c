@@ -534,13 +534,16 @@ static term nif_tones(Context *ctx, int argc, term argv[])
             || (ar >= 3 && !term_is_integer(term_get_tuple_element(t, 2)))) {
             RAISE_ERROR(BADARG_ATOM);
         }
-        hz[n] = (int) term_to_int(term_get_tuple_element(t, 0));
-        ms[n] = (int) term_to_int(term_get_tuple_element(t, 1));
-        level[n] = ar >= 3 ? (int) term_to_int(term_get_tuple_element(t, 2)) : 100;
+        const avm_int_t h = term_to_int(term_get_tuple_element(t, 0)), d = term_to_int(term_get_tuple_element(t, 1));
+        const avm_int_t lv = ar >= 3 ? term_to_int(term_get_tuple_element(t, 2)) : 100;
         const term shape = ar == 4 ? term_get_tuple_element(t, 3) : FLAT;
         if (shape != BLOOP && shape != FLAT) RAISE_ERROR(BADARG_ATOM);
+        // each note is bounded before it is added: so the sum (24 notes at most) cannot overflow
+        if (h < 0 || h > 8000 || d < 1 || d > TONE_MAX_MS || lv < 0 || lv > 100) RAISE_ERROR(BADARG_ATOM);
+        hz[n] = (int) h;
+        ms[n] = (int) d;
+        level[n] = (int) lv;
         bloop[n] = shape == BLOOP;
-        if (hz[n] < 0 || hz[n] > 8000 || ms[n] < 1 || level[n] < 0 || level[n] > 100) RAISE_ERROR(BADARG_ATOM);
         total_ms += ms[n++];
     }
     if (n == 0 || total_ms > TONE_MAX_MS || vol < 0 || vol > 100) RAISE_ERROR(BADARG_ATOM);

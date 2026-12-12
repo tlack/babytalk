@@ -469,7 +469,7 @@ only while playing. `{error, busy}` while listening.
 
 **`tones(Notes, Volume) -> {ok, Ref} | {error, busy | no_memory}`**
 Plays notes made on the board (chimes, cues); same messages and rules as `play/3`. Each note
-is `{Hz, Ms}`, `{Hz, Ms, Level}` or `{Hz, Ms, Level, Shape}`: Hz 0..8000 (0 = a rest), Ms >= 1,
+is `{Hz, Ms}`, `{Hz, Ms, Level}` or `{Hz, Ms, Level, Shape}`: Hz 0..8000 (0 = a rest), Ms 1..6000,
 Level 0..100 (of the note's full loudness; default 100), Shape `flat` (steady, 8 ms edges;
 the default) or `bloop` (a soft rise then a natural fall, the pitch settling slightly: for
 ambient sounds). Up to 24 notes and 6 s per call.

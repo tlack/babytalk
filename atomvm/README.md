@@ -342,8 +342,9 @@ listen_demo_sup (one_for_all)
 
 Put the listener under a supervisor: if the mic fails it crashes, and the restart re-opens
 everything. It traps exits, so its `terminate/2` releases the mic even when its supervisor
-shuts it down. A wake phrase that can't be installed is reported as `{phrase_error, Code}`
-(no model, or an unreadable one) rather than crashed on, and the listener waits for the app.
+shuts it down. A wake phrase that can't be installed (`{phrase_error, Code}`: no model, or
+an unreadable one) or a mic that can't be opened (`{listen_error, Code}`) is reported rather
+than crashed on, and the listener waits for the app.
 
 **Use `one_for_all`** (as the apps do), not `rest_for_one`: AtomVM's `supervisor` has no
 `rest_for_one`. It accepts the option, but the first time any child ends (a crash, or a normal
@@ -532,8 +533,10 @@ Events arrive as `{babytalk_listener, Event}`:
 | `{command, Text}` | the message after the wake phrase (`<<>>` if nothing was understood) |
 | `{answer, Text}` | the answer to `ask/3` |
 | `{said, Text}` | `say/2` finished speaking `Text` |
-| `{error, Code}`, `{say_error, Code}`, `{play_error, Code}` | a wake-window transcription, a synthesis or a playback failed |
+| `{error, Code}` | a wake-window transcription failed |
+| `{say_error, Code}`, `{play_error, Code}` | speech couldn't be synthesized, or a sound couldn't be started or played (`say/2`, `tones/2`, `play/3` answering `{error, no_memory}`, say): it is skipped and the listener goes on |
 | `{phrase_error, Code}` | the wake phrase couldn't be installed: no `model` partition, or an unreadable one. The listener stays idle (mic off) until `wake_on/2` or `ask/3` |
+| `{listen_error, Code}` | the mic couldn't be opened (`listen/1` answering anything but `busy`): the listener stays idle, as with `phrase_error` |
 
 Calls (all casts, returning `ok`):
 

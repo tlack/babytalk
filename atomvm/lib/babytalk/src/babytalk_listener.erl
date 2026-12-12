@@ -19,6 +19,11 @@
 %%   {babytalk_listener, {phrase_error, Code}}  the wake phrase couldn't be installed (no
 %%                                               model, or an unreadable one): the listener
 %%                                               waits (mic off) for wake_on/2 or ask/3
+%%   {babytalk_listener, {listen_error, Code}}  the mic couldn't be opened (anything but a
+%%                                               busy port): the listener waits, as above
+%%   {babytalk_listener, {say_error | play_error, Code}}
+%%                                               speech couldn't be synthesized or started,
+%%                                               or played (the sound is skipped)
 %% After a {command, _} the subscriber may answer with say/2 within reply_ms; then (or
 %% right away if it doesn't) the ready chime plays and wake listening resumes.
 %%
@@ -175,8 +180,12 @@ handle_info(retry_decode, #st{decoding = {pending, Pcm}} = St) ->
 handle_info({babytalk, Ref, Result}, #st{out_ref = {say, Ref, {say, _, _} = Item}} = St) ->
     case Result of
         {ok, Pcm, Info} ->
-            {ok, P} = babytalk:play(Pcm, proplists:get_value(rate, Info), maps:get(voice_volume, St#st.opts)),
-            {noreply, St#st{out_ref = {play, P, Item}}};
+            case babytalk:play(Pcm, proplists:get_value(rate, Info), maps:get(voice_volume, St#st.opts)) of
+                {ok, P} -> {noreply, St#st{out_ref = {play, P, Item}}};
+                {error, E} ->                     % the speech is lost; on with the queue
+                    notify(St, {play_error, E}),
+                    {noreply, pump(St#st{out_ref = none})}
+            end;
         {error, E} ->
             notify(St, {say_error, E}),
             {noreply, pump(St#st{out_ref = none})}
@@ -255,9 +264,11 @@ pump(#st{out = [Item | Rest], opts = Opts} = St) ->
               end,
     case Started of
         {Kind, {ok, Ref}} -> St#st{out = Rest, out_ref = {Kind, Ref, Item}};
-        {_, {error, busy}} ->                   % a transcription is finishing
+        {_, {error, busy}} ->                   % the audio port is taken (a stream still stopping): try again
             erlang:send_after(50, self(), retry_output),
-            St
+            St;
+        {say, {error, E}} -> notify(St, {say_error, E}), pump(St#st{out = Rest});   % it couldn't be started
+        {play, {error, E}} -> notify(St, {play_error, E}), pump(St#st{out = Rest})
     end.
 
 enter(idle, St) ->
@@ -282,9 +293,11 @@ listen(Phase, #st{opts = #{chunk_ms := C}} = St) ->
         {ok, Ref} ->
             St#st{phase = Phase, mic = {on, Ref}, win = [], win_bytes = 0, last = now_ms(),
                   msg = [], msg_bytes = 0, voiced = false, quiet = 0, peak = 0, levels = []};
-        {error, busy} ->
+        {error, busy} ->                       % the port is taken: try again
             erlang:send_after(50, self(), retry_output),
-            St
+            St;
+        {error, E} ->                           % reported; the app decides what's next
+            notify(St, {listen_error, E}), St#st{phase = idle}
     end.
 
 %% ---------------------------------------------------------------------------- listening

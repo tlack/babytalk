@@ -45,7 +45,7 @@ transcribe_nif(_Pcm) -> erlang:nif_error(undefined).
 %%   {babytalk_mic, Ref, {error, Code}}     on a capture failure (also the last message)
 %% One listener at a time: others get {error, busy}. The stream can't outlive its owner: if the
 %% listening process dies, it ends at the next chunk and the mic is released.
--spec listen(pos_integer()) -> {ok, reference()} | {error, busy}.
+-spec listen(pos_integer()) -> {ok, reference()} | {error, busy | no_memory}.
 listen(ChunkMs) -> ?MODULE:listen_nif(ChunkMs).
 
 listen_nif(_ChunkMs) -> erlang:nif_error(undefined).
@@ -98,9 +98,9 @@ drain(Ref) ->
 %% with 24 kHz mono PCM and Info = [{rate, 24000}, {phonemes, N}, {g2p_ms, F}, {synth_ms, F}].
 %% Shares the engine with transcription: one at a time ({error, busy}).
 %% Options: length_scale (1.0 = the voice's own pace; 1.1 = 10% slower, 0.5..2.0).
--spec say(iodata()) -> {ok, reference()} | {error, busy}.
+-spec say(iodata()) -> {ok, reference()} | {error, busy | no_memory}.
 say(Text) -> say(Text, #{}).
--spec say(iodata(), #{length_scale => float()}) -> {ok, reference()} | {error, busy}.
+-spec say(iodata(), #{length_scale => float()}) -> {ok, reference()} | {error, busy | no_memory}.
 say(Text, Opts) -> ?MODULE:say_nif(Text, round(maps:get(length_scale, Opts, 1.0) * 1000)).
 
 say_nif(_Text, _LengthPermille) -> erlang:nif_error(undefined).

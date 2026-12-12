@@ -363,7 +363,8 @@ Conventions for everything below:
 - **Async calls** return `{ok, Ref}` and later send the caller one message tagged with that
   `Ref`. The `_sync` variants wait for it.
 - **`{error, busy}`**: the engine or the audio port is taken (one user at a time).
-  **`{error, no_memory}`**: PSRAM for a copy of the input couldn't be allocated.
+  **`{error, no_memory}`**: PSRAM for a copy of the input couldn't be allocated, or the task
+  that does the work could not be started at boot (the board was out of memory then).
 - **Bad arguments** (wrong type, out of range) raise `badarg`, as BIFs do.
 - `Code` in `{error, Code}` is a negative integer from C: see [Error reference](#error-reference).
 
@@ -408,7 +409,7 @@ saved per MB per transcription). `0` releases them. Returns the bytes actually c
 
 #### Microphone
 
-**`listen(ChunkMs) -> {ok, Ref} | {error, busy}`**
+**`listen(ChunkMs) -> {ok, Ref} | {error, busy | no_memory}`**
 Streams the mic to the caller in `ChunkMs` pieces (20..10000 ms), gapless, while
 transcriptions keep running:
 
@@ -443,7 +444,7 @@ hundred, speech at arm's length 1000 and up.
 
 #### Text to speech
 
-**`say(Text) -> {ok, Ref} | {error, busy}`**, **`say(Text, #{length_scale => S})`**
+**`say(Text) -> {ok, Ref} | {error, busy | no_memory}`**, **`say(Text, #{length_scale => S})`**
 Starts synthesizing `Text` (English, iodata) with the sanoTTS `en_us_e12nano` voice; later
 `{babytalk, Ref, {ok, Pcm24k, Info} | {error, Code}}`. `S` is the pace: 1.0 = the voice's
 own, 1.1 = 10% slower (0.5..2.0). Shares the engine with transcription. Takes about a

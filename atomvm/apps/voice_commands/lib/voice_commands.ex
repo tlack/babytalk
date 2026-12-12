@@ -4,12 +4,12 @@ defmodule VoiceCommands do
   "hello", "count to three", "how long have you been up" or "how much memory do you have".
   Anything else is repeated back.
 
-      VoiceCommands.Supervisor (rest_for_one)
+      VoiceCommands.Supervisor (one_for_all)
       |-- VoiceCommands.Responder   turns each command into a reply
       `-- BabyTalk.Listener         mic + speaker: wake phrase -> command -> reply
 
-  The responder starts first, so it is there to receive the listener's first event; if it
-  crashes, the listener restarts with it (rest_for_one).
+  The responder starts first, so it is there to receive the listener's first event. If either
+  ends, both restart (one_for_all): AtomVM's supervisor has no rest_for_one.
   """
 
   # The wake phrase as the model tends to hear it, with its threshold
@@ -33,7 +33,7 @@ defmodule VoiceCommands do
     }
 
     children = [VoiceCommands.Responder, {BabyTalk.Listener, listener}]
-    {:ok, _sup} = Supervisor.start_link(children, strategy: :rest_for_one, name: VoiceCommands.Supervisor)
+    {:ok, _sup} = Supervisor.start_link(children, strategy: :one_for_all, name: VoiceCommands.Supervisor)
     IO.puts("voice_commands: say \"wake up tomato face\"")
     Process.sleep(:infinity)
   end

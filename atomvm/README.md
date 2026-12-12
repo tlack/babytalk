@@ -165,7 +165,7 @@ children = [
   MyApp.Responder,
   {BabyTalk.Listener, %{notify: MyApp.Responder, spellings: ["hey computer"], threshold: -21.0}}
 ]
-Supervisor.start_link(children, strategy: :rest_for_one)
+Supervisor.start_link(children, strategy: :one_for_all)
 ```
 
 The whole app, with a few commands: [`apps/voice_commands`](apps/voice_commands).
@@ -331,11 +331,11 @@ supervision, state and policy are Erlang.
   | message | *wake* (A5 -> D6) | records until 700 ms of quiet after speech (or 6 s) |
   | idle | *decoding* (G5 -> C5) | transcribes, reports `{command, Text}`, speaks any reply, then *ready* again |
 
-- `apps/listen_demo` shows the shape: a `rest_for_one` supervisor over a responder (the
+- `apps/listen_demo` shows the shape: a `one_for_all` supervisor over a responder (the
   subscriber, which answers "You said: ...") and the listener.
 
 ```
-listen_demo_sup (rest_for_one)
+listen_demo_sup (one_for_all)
 |-- listen_demo_responder    handle_info({babytalk_listener, {command, Text}}, ...) -> say/2
 `-- babytalk_listener        mic + speaker: wake -> message -> transcribe -> reply
 ```
@@ -343,6 +343,12 @@ listen_demo_sup (rest_for_one)
 Put the listener under a supervisor: if the mic or the engine fails it crashes, and the
 restart re-opens everything. It traps exits, so its `terminate/2` releases the mic even when
 its supervisor shuts it down.
+
+**Use `one_for_all`** (as the apps do), not `rest_for_one`: AtomVM's `supervisor` has no
+`rest_for_one`. It accepts the option, but the first time any child ends (a crash, or a normal
+`babytalk_listener:stop/1`) the supervisor dies with `function_clause`, and with it the
+application. With `one_for_all` a child's end restarts both children in start order, which is
+what `rest_for_one` was for here: the responder is back before the listener sends it anything.
 
 ## API reference
 

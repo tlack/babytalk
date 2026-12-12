@@ -11,7 +11,7 @@
 %%   you:   "turn on the lights"
 %%   board: "You said: turn on the lights"
 %%
-%%   wakeword_demo_sup (rest_for_one)
+%%   wakeword_demo_sup (one_for_all)
 %%   |-- babytalk_listener   mic + speaker; starts with no wake phrase
 %%   `-- wakeword_demo_app   the dialog: enrolling -> confirming -> running
 -module(wakeword_demo).

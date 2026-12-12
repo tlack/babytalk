@@ -21,6 +21,9 @@ start_link() -> supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 init([]) ->
     Listener = maps:merge(#{spellings => ?SPELLINGS, threshold => -21.0, notify => listen_demo_responder},
                           ?AUDIO),
-    {ok, {#{strategy => rest_for_one, intensity => 5, period => 60},
+    %% one_for_all: if either ends (a crash, or babytalk_listener:stop/1), both restart, the
+    %% responder first. (AtomVM's supervisor has no rest_for_one: it accepts the option, but
+    %% the first child's exit kills the supervisor.)
+    {ok, {#{strategy => one_for_all, intensity => 5, period => 60},
           [#{id => responder, start => {listen_demo_responder, start_link, []}},
            #{id => listener, start => {babytalk_listener, start_link, [babytalk_listener, Listener]}}]}}.

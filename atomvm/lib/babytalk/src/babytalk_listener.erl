@@ -16,6 +16,9 @@
 %%   {babytalk_listener, {command, Text}}        the message after it
 %%   {babytalk_listener, {answer, Text}}         the answer to ask/3
 %%   {babytalk_listener, {said, Text}}           say/2 finished speaking Text
+%%   {babytalk_listener, {phrase_error, Code}}  the wake phrase couldn't be installed (no
+%%                                               model, or an unreadable one): the listener
+%%                                               waits (mic off) for wake_on/2 or ask/3
 %% After a {command, _} the subscriber may answer with say/2 within reply_ms; then (or
 %% right away if it doesn't) the ready chime plays and wake listening resumes.
 %%
@@ -24,7 +27,9 @@
 %% the wake loop. With no spellings at start, the listener chimes and waits: an app can
 %% enroll a wake phrase first (apps/wakeword_demo).
 %%
-%% Put it under a supervisor: if the mic or the engine fails, it crashes and restarts clean.
+%% Put it under a supervisor: if the mic fails, it crashes and restarts clean. A wake phrase
+%% that can't be installed is reported ({phrase_error, Code}) and the listener waits for the
+%% next wake_on/2 or ask/3.
 %% Options (map): notify (required); audio (the board's mic and speaker, as
 %% babytalk:audio_config/1 takes it: a preset name or a map; default: leave the board in use
 %% alone); spellings ([binary()], [] = no wake phrase);
@@ -260,7 +265,9 @@ enter(idle, St) ->
 enter(wake, #st{phrase = Spellings} = St) when Spellings =/= none ->
     case babytalk:phrase(Spellings) of             % install the new wake phrase first
         {ok, _} -> enter(wake, St#st{phrase = none});
-        {error, busy} -> erlang:send_after(50, self(), retry_output), St
+        {error, busy} -> erlang:send_after(50, self(), retry_output), St;  % a job is finishing: try again
+        {error, Code} ->                          % no model, or an unreadable one: not ours to fix
+            notify(St, {phrase_error, Code}), St#st{phase = idle}
     end;
 enter({message, Kind, Fixed}, St) ->
     listen(message, St#st{msg_kind = Kind, msg_fixed = Fixed});

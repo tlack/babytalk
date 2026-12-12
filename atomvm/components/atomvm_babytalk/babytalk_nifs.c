@@ -5,7 +5,8 @@
 //       then the caller gets {babytalk, Ref, {ok, Text, Info} | {error, Code}}
 //   babytalk:listen_nif(ChunkMs) -> {ok, Ref} | {error, busy}
 //       then {babytalk_mic, Ref, Pcm16Mono} every ChunkMs (the board's mic, 16 kHz, gapless)
-//       until stop_listening(), then {babytalk_mic, Ref, stopped}; or {babytalk_mic, Ref, {error, Code}}
+//       until stop_listening(), then {babytalk_mic, Ref, stopped}; or {babytalk_mic, Ref, {error, Code}};
+//       or, with no last message, when the listening process is gone (checked before each chunk)
 //   babytalk:stop_listening() -> ok
 //   babytalk:play_nif(Pcm16Mono, Rate, Volume) -> {ok, Ref} | {error, busy}
 //       then {babytalk_play, Ref, done | {error, Code}} (the board's speaker)
@@ -373,13 +374,20 @@ static void audio_task(void *arg)
             continue;
         }
         if (!rc) rc = board_audio_rx_start();
+        bool gone = false;  // the listener's process ended without stop_listening()
         while (!rc && atomic_load(&s_mic_on)) {
+            if (!globalcontext_process_exists(s_glb, pid)) {  // nobody left to send chunks to
+                gone = true;
+                break;
+            }
             send_audio(pid, ref, A_BABYTALK_MIC, term_binary_heap_size((size_t) s_aj.frames * 2), fill_chunk, &rc);
         }
         board_audio_rx_stop();
         if (rc) ESP_LOGW(TAG, "mic failed: %d", rc);
+        else if (gone) ESP_LOGI(TAG, "the listening process is gone: mic released");
         atomic_store(&s_mic_on, 0);
         atomic_store(&s_audio_claimed, 0);
+        if (gone) continue;  // its last message would go to nobody
         if (rc) send_audio(pid, ref, A_BABYTALK_MIC, TUPLE_SIZE(2), fill_error, &rc);
         else send_audio(pid, ref, A_BABYTALK_MIC, 0, fill_atom, (void *) A_STOPPED);
     }

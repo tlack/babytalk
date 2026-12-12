@@ -417,7 +417,8 @@ transcriptions keep running:
 | `{babytalk_mic, Ref, {error, Code}}` | a capture failure (also the last message) |
 
 One listener at a time, and not while the speaker plays. The first 200 ms after starting
-are discarded (the ADC settling).
+are discarded (the ADC settling). The stream can't outlive its owner: if the listening
+process dies, the stream ends at the next chunk and the mic is released.
 
 **`stop_listening() -> ok`**
 Ends the stream after the current chunk. Wait for `stopped` before playing: the port is

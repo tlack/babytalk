@@ -43,7 +43,8 @@ transcribe_nif(_Pcm) -> erlang:nif_error(undefined).
 %%   {babytalk_mic, Ref, Pcm}               every ChunkMs
 %%   {babytalk_mic, Ref, stopped}           after stop_listening/0 (the last message)
 %%   {babytalk_mic, Ref, {error, Code}}     on a capture failure (also the last message)
-%% One listener at a time: others get {error, busy}.
+%% One listener at a time: others get {error, busy}. The stream can't outlive its owner: if the
+%% listening process dies, it ends at the next chunk and the mic is released.
 -spec listen(pos_integer()) -> {ok, reference()} | {error, busy}.
 listen(ChunkMs) -> ?MODULE:listen_nif(ChunkMs).
 

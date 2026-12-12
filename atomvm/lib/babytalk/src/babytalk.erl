@@ -212,12 +212,18 @@ reserve_at_boot(On) when is_boolean(On) ->
 %%     mic => #{codec => es7210, address => 16#40, gain => default, slot => left},
 %%     speaker => #{codec => es8311, address => 16#18},
 %%     amp => {ch32v003, 16#24, 4},
-%%     power => {ch32v003, 16#24, 6}}
+%%     power => {ch32v003, 16#24, 6, active_high, 16#07}}
 %% Pins are GPIO numbers, or `none` (dout with no speaker, din with no mic, mclk if the
 %% codec makes its own clock). gain is the codec's own step (ES7210 0..14, ES8311 0..7, 6 dB
 %% each) or `default`; slot is the I2S slot the mic is on (left | right). An I2C bus that
 %% something else already opened on that port (a camera, a display) is shared, and its pins
 %% are whatever that driver set.
+%%
+%% A switch is none, {gpio, Pin}, {ch32v003 | pca9555, Addr, Pin}, with active_low as one
+%% more element where it isn't. A CH32V003's output register can't be read back and is written
+%% all eight pins at once, so every write also sets the expander's other pins: low unless a
+%% ch32v003 switch has a fifth element, a bit map of their levels (bit N = pin N high). The
+%% amp and the rail on one expander must give it the same value.
 %%
 %% audio_config/1 releases the old pins, brings the new board up and waits for it: ok, or
 %% an error (then the previous board is in force again). The errors:
@@ -232,7 +238,8 @@ reserve_at_boot(On) when is_boolean(On) ->
 %%   {error, custom_board}            this firmware has its own audio driver
 -type switch() :: none | {gpio, non_neg_integer()} | {gpio, non_neg_integer(), active_low}
                 | {ch32v003 | pca9555, 0..127, non_neg_integer()}
-                | {ch32v003 | pca9555, 0..127, non_neg_integer(), active_low}.
+                | {ch32v003 | pca9555, 0..127, non_neg_integer(), active_low}
+                | {ch32v003, 0..127, non_neg_integer(), active_low | active_high, 0..255}.
 -type audio_config() :: #{board => atom(), i2c => map(), i2s => map(), mic => map() | none,
                           speaker => map() | none, amp => switch(), power => switch()}.
 
@@ -344,25 +351,33 @@ enc(slot, left, _) -> 0;
 enc(slot, right, _) -> 1;
 enc(_, _, Where) -> throw({bad_value, Where}).
 
-switch_to(none, _) -> [0, 0, -1, 0];
-switch_to({gpio, Pin}, _) when is_integer(Pin) -> [1, 0, Pin, 0];
-switch_to({gpio, Pin, active_low}, _) when is_integer(Pin) -> [1, 0, Pin, 1];
-switch_to({Exp, Addr, Pin}, W) -> switch_to({Exp, Addr, Pin, active_high}, W);
-switch_to({Exp, Addr, Pin, Pol}, W) when is_integer(Addr), is_integer(Pin), (Pol =:= active_low orelse Pol =:= active_high) ->
-    Kind = case Exp of ch32v003 -> 2; pca9555 -> 3; _ -> throw({bad_value, [W]}) end,
-    [Kind, Addr, Pin, case Pol of active_low -> 1; active_high -> 0 end];
+switch_to(none, _) -> [0, 0, -1, 0, 0];
+switch_to({gpio, Pin}, _) when is_integer(Pin) -> [1, 0, Pin, 0, 0];
+switch_to({gpio, Pin, active_low}, _) when is_integer(Pin) -> [1, 0, Pin, 1, 0];
+switch_to({Exp, Addr, Pin}, W) -> switch_to({Exp, Addr, Pin, active_high, 0}, W);
+switch_to({Exp, Addr, Pin, Pol}, W) -> switch_to({Exp, Addr, Pin, Pol, 0}, W);
+switch_to({ch32v003, Addr, Pin, Pol, Others}, _) when is_integer(Addr), is_integer(Pin), is_integer(Others),
+                                                        Others >= 0, Others =< 255,
+                                                        (Pol =:= active_low orelse Pol =:= active_high) ->
+    [2, Addr, Pin, pol_bit(Pol), Others];
+switch_to({pca9555, Addr, Pin, Pol, 0}, _) when is_integer(Addr), is_integer(Pin),
+                                                 (Pol =:= active_low orelse Pol =:= active_high) ->
+    [3, Addr, Pin, pol_bit(Pol), 0];
 switch_to(_, W) -> throw({bad_value, [W]}).
+
+pol_bit(active_low) -> 1;
+pol_bit(active_high) -> 0.
 
 from_tuple(T) ->
     [I2cPort, Sda, Scl, Hz, I2sPort, Mclk, Bclk, Ws, Dout, Din, MicC, MicA, MicG, MicS, SpkC, SpkA,
-     AK, AA, AP, AL, PK, PA, PP, PL] = tuple_to_list(T),
+     AK, AA, AP, AL, AO, PK, PA, PP, PL, PO] = tuple_to_list(T),
     #{i2c => #{port => I2cPort, sda => Sda, scl => Scl, speed_hz => Hz},
       i2s => #{port => I2sPort, mclk => dec_pin(Mclk), bclk => Bclk, ws => Ws, dout => dec_pin(Dout),
                din => dec_pin(Din)},
       mic => #{codec => dec_codec(MicC), address => MicA, gain => case MicG of -1 -> default; G -> G end,
                slot => case MicS of 0 -> left; _ -> right end},
       speaker => #{codec => dec_codec(SpkC), address => SpkA},
-      amp => switch_from([AK, AA, AP, AL]), power => switch_from([PK, PA, PP, PL])}.
+      amp => switch_from([AK, AA, AP, AL, AO]), power => switch_from([PK, PA, PP, PL, PO])}.
 
 dec_pin(-1) -> none;
 dec_pin(P) -> P.
@@ -371,16 +386,21 @@ dec_codec(1) -> es7210;
 dec_codec(2) -> es8311;
 dec_codec(_) -> none.
 
-switch_from([0, _, _, _]) -> none;
-switch_from([1, _, Pin, 0]) -> {gpio, Pin};
-switch_from([1, _, Pin, 1]) -> {gpio, Pin, active_low};
-switch_from([K, Addr, Pin, Low]) ->
+switch_from([0, _, _, _, _]) -> none;
+switch_from([1, _, Pin, 0, _]) -> {gpio, Pin};
+switch_from([1, _, Pin, 1, _]) -> {gpio, Pin, active_low};
+switch_from([2, Addr, Pin, Low, Others]) when Others =/= 0 -> switch_pol(ch32v003, Addr, Pin, Low, Others);
+switch_from([K, Addr, Pin, Low, _]) ->
     Exp = case K of 2 -> ch32v003; _ -> pca9555 end,
-    case Low of 1 -> {Exp, Addr, Pin, active_low}; _ -> {Exp, Addr, Pin} end.
+    switch_pol(Exp, Addr, Pin, Low, none).
+
+switch_pol(Exp, Addr, Pin, Low, Others) ->
+    Pol = case Low of 1 -> active_low; _ -> active_high end,
+    case Others of none -> {Exp, Addr, Pin, Pol}; _ -> {Exp, Addr, Pin, Pol, Others} end.
 
 %% the C side's field number (1-based, board_audio_check) -> [Section, Key]
-field_path(N) when N >= 17, N =< 20 -> [amp];
-field_path(N) when N >= 21 -> [power];
+field_path(N) when N >= 17, N =< 21 -> [amp];
+field_path(N) when N >= 22 -> [power];
 field_path(N) ->
     lists:nth(N, [[i2c, port], [i2c, sda], [i2c, scl], [i2c, speed_hz],
                   [i2s, port], [i2s, mclk], [i2s, bclk], [i2s, ws], [i2s, dout], [i2s, din],

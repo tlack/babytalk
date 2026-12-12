@@ -47,6 +47,18 @@ pins at once, so keep a shadow copy; `0x02` sets the direction (1 = output). Rai
 initialising the codecs; raise P4 only once I2S is streaming (no turn-on pop), and drop it
 when done.
 
+The expander is not BabyTalk's alone: the vendor's BSP header (`esp32_s3_cam_ovxxxx.h`) puts
+the display connector's LCD and touch reset lines on it too (and its backlight on the
+expander's PWM output, the battery voltage on its ADC input), though it disagrees with itself
+about which pin is which. Nothing can read the output register back, so a driver can only
+write all eight pins from what it remembers: Waveshare's Arduino audio example starts with
+every pin an output and every pin low, and so does BabyTalk (`atomvm/components/atomvm_babytalk/board_audio.c`,
+`ctl_set`), on its first use and on every later write. A display on the connector therefore
+loses its reset lines to BabyTalk unless the configuration says where they belong: a
+`ch32v003` switch takes their levels as a fifth element
+(`power => {ch32v003, 16#24, 6, active_high, 16#07}`; see the atomvm README, "Configuring your
+board"). Not checked on a board with a display attached.
+
 ### 3.3 I2S MONO garbles this codec pair: always run STEREO
 MONO leaves one slot empty and audibly modulates speech; a sine test hides it completely.
 Capture STEREO and keep the left slot; play mono as the same sample in both slots.

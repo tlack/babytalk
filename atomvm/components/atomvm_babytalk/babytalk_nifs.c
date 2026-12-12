@@ -693,9 +693,9 @@ static term nif_stop_listening_ref(Context *ctx, int argc, term argv[])
 // ------------------------------------------------------------------------------ audio board
 // The board configuration crosses as a flat tuple of integers (babytalk.erl turns it into
 // and from maps): I2C port, SDA, SCL, Hz; I2S port, MCLK, BCLK, WS, DOUT, DIN; mic codec,
-// address, gain, slot; speaker codec, address; amp kind, address, pin, active_low; power
-// the same. Pins -1 = unused.
-#define AUDIO_FIELDS 24
+// address, gain, slot; speaker codec, address; amp kind, address, pin, active_low, others;
+// power the same. Pins -1 = unused.
+#define AUDIO_FIELDS 26
 
 #ifndef CONFIG_BABYTALK_BOARD_CUSTOM
 static void ctl_to(avm_int_t *v, const board_audio_ctl_t *c)
@@ -704,6 +704,7 @@ static void ctl_to(avm_int_t *v, const board_audio_ctl_t *c)
     v[1] = c->addr;
     v[2] = c->pin;
     v[3] = c->active_low;
+    v[4] = c->others;
 }
 
 static void ctl_from(board_audio_ctl_t *c, const avm_int_t *v)
@@ -712,6 +713,7 @@ static void ctl_from(board_audio_ctl_t *c, const avm_int_t *v)
     c->addr = (uint8_t) v[1];
     c->pin = (int8_t) v[2];
     c->active_low = (int8_t) v[3];
+    c->others = (uint8_t) v[4];
 }
 
 static void cfg_to(avm_int_t *v, const board_audio_config_t *c)
@@ -720,14 +722,14 @@ static void cfg_to(avm_int_t *v, const board_audio_config_t *c)
                              c->dout, c->din, c->mic, c->mic_addr, c->mic_gain, c->mic_slot, c->spk, c->spk_addr};
     memcpy(v, a, sizeof(a));
     ctl_to(v + 16, &c->amp);
-    ctl_to(v + 20, &c->power);
+    ctl_to(v + 21, &c->power);
 }
 
 // 0, or the first field out of its type's range (1-based)
 static int cfg_from(board_audio_config_t *c, const avm_int_t *v)
 {
     for (int i = 0; i < AUDIO_FIELDS; i++) {
-        const avm_int_t lo = i == 3 ? 0 : -128, hi = i == 3 ? 10000000 : 255;
+        const avm_int_t lo = i == 3 || i == 20 || i == 25 ? 0 : -128, hi = i == 3 ? 10000000 : 255;
         if (v[i] < lo || v[i] > hi) return i + 1;
     }
     *c = (board_audio_config_t) {
@@ -736,7 +738,7 @@ static int cfg_from(board_audio_config_t *c, const avm_int_t *v)
         .dout = (int8_t) v[8], .din = (int8_t) v[9], .mic = (int8_t) v[10], .mic_addr = (int8_t) v[11],
         .mic_gain = (int8_t) v[12], .mic_slot = (int8_t) v[13], .spk = (int8_t) v[14], .spk_addr = (int8_t) v[15]};
     ctl_from(&c->amp, v + 16);
-    ctl_from(&c->power, v + 20);
+    ctl_from(&c->power, v + 21);
     return 0;
 }
 

@@ -238,7 +238,7 @@ preset): `#{i2s => #{din => 21}}` keeps the other I2S pins. The full form, with 
   mic     => #{codec => es7210, address => 16#40, gain => default, slot => left},
   speaker => #{codec => es8311, address => 16#18},
   amp     => {ch32v003, 16#24, 4},
-  power   => {ch32v003, 16#24, 6}}
+  power   => {ch32v003, 16#24, 6, active_high, 16#07}}   % (the last two are optional: see below)
 ```
 
 | Key | Values |
@@ -251,10 +251,23 @@ preset): `#{i2s => #{din => 21}}` keeps the other I2S pins. The full form, with 
 | `mic.slot` | `left` or `right`: the I2S slot the mic is on |
 | `speaker.codec` | `es8311` or `none` (also: `speaker => none`) |
 | `address` | the chip's 7-bit I2C address |
-| `amp`, `power` | `none` · `{gpio, Pin}` · `{ch32v003, Addr, Pin}` · `{pca9555, Addr, Pin}`, each optionally with `active_low` as a last element: `{gpio, 46, active_low}` |
+| `amp`, `power` | `none` · `{gpio, Pin}` · `{ch32v003, Addr, Pin}` · `{pca9555, Addr, Pin}`, each optionally with `active_low` as a last element: `{gpio, 46, active_low}`; and for `ch32v003`, optionally the expander's other pins after that: `{ch32v003, 16#24, 6, active_high, 16#07}` (below) |
 
 With one ES8311 as both mic and speaker (same address in both), it's set up for both
 directions at once; an ES8311 as speaker only gets the DAC-only setup.
+
+**A CH32V003 expander carries every pin on every write.** Its output register can't be read
+back and takes all eight pins at once, so BabyTalk keeps a copy of it: its own pin (the amp,
+the rail) and the other pins, which it holds **low** unless the board says otherwise, as
+Waveshare's own driver does. So a camera, display or touch driver that holds one of them high
+loses it on BabyTalk's first `listen`, `play`, `tones` or `audio_config/1` call, and on every
+later one. To keep the other pins where they belong, give a `ch32v003` switch a fifth element,
+a bit map of their levels (bit N = pin N high): `{ch32v003, 16#24, 6, active_high, 16#07}`
+keeps pins 0..2 high. All eight pins are made outputs either way. The amp and the rail on one
+expander must give the same value (`{error, {bad_value, [power]}}` otherwise). On the
+S3-CAM the expander also carries the display connector's reset lines
+([notes](../docs/BOARD_WAVESHARE_S3_CAM.md), section 3.2), and the preset doesn't say: the
+display's driver has to take them back, or the app has to configure the levels.
 
 `audio_config/1` releases the old pins, brings the new board up right away and waits for it,
 so a wrong pin or address shows immediately:

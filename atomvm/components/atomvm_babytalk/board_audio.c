@@ -114,7 +114,11 @@ int board_audio_check(const board_audio_config_t *c)
     if (c->spk != BA_CODEC_NONE && c->spk != BA_CODEC_ES8311) return 15;
     if (spk && !addr_ok(c->spk_addr)) return 16;
     if (!ctl_ok(&c->amp)) return 17;
-    if (!ctl_ok(&c->power)) return 21;
+    if (!ctl_ok(&c->power)) return 22;
+    if (c->amp.kind == BA_CTL_CH32V003 && c->power.kind == BA_CTL_CH32V003 && c->amp.addr == c->power.addr
+        && c->amp.others != c->power.others) {
+        return 26;  // one expander, two ideas about its other pins
+    }
     return 0;
 }
 
@@ -156,7 +160,9 @@ static int rd(i2c_master_dev_handle_t d, uint8_t reg, uint8_t *val)
 
 // ------------------------------------------------------------------------------ switches
 // The CH32V003's output register (0x03) is write-only and takes all eight pins at once: keep
-// a shadow per expander.
+// a shadow per expander. It holds our pin and the board's levels for the others
+// (board_audio_ctl_t.others); the shadow starts over at board_audio_configure, which sets
+// every pin an output again.
 static struct {
     uint8_t addr, out;
     bool used;
@@ -183,12 +189,14 @@ static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
     case BA_CTL_CH32V003: {
         i2c_master_dev_handle_t d = dev(c->addr);
         int i = ch_slot(c->addr);
-        if (i < 0) {  // first use: all eight pins outputs, all low
+        if (i < 0) {  // first use: all eight pins outputs; the copy starts with this pin off
             i = s_ch[0].used ? 1 : 0;
             if (s_ch[i].used || wr(d, 0x02, 0xFF)) return -1;
             s_ch[i].used = true;
             s_ch[i].addr = c->addr;
-            s_ch[i].out = 0;
+            // and the other pins as the board says (low unless it does): every write below
+            // carries them, so a driver sharing the expander can't hold one elsewhere
+            s_ch[i].out = (uint8_t) (c->others & ~(1 << c->pin));
         }
         uint8_t v = level ? (s_ch[i].out | (1 << c->pin)) : (s_ch[i].out & ~(1 << c->pin));
         if (wr(d, 0x03, v)) return -1;

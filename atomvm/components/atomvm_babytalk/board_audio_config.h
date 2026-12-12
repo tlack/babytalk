@@ -18,7 +18,7 @@ extern "C" {
 enum { BA_CODEC_NONE = 0, BA_CODEC_ES7210 = 1, BA_CODEC_ES8311 = 2 };
 // How a switch (the amp enable, the audio rail) is driven:
 //   GPIO      a pin of the chip                                    pin
-//   CH32V003  Waveshare's CH32V003 IO expander (write-only latch)  addr, pin 0..7
+//   CH32V003  Waveshare's CH32V003 IO expander (write-only latch)  addr, pin 0..7, others
 //   PCA9555   PCA9555 / TCA9555 / XL9555 16-bit IO expander        addr, pin 0..15
 enum { BA_CTL_NONE = 0, BA_CTL_GPIO = 1, BA_CTL_CH32V003 = 2, BA_CTL_PCA9555 = 3 };
 
@@ -27,6 +27,11 @@ typedef struct {
     uint8_t addr;       // I2C address (expanders)
     int8_t pin;
     int8_t active_low;  // 1: on = low
+    // CH32V003 only. Its output register can't be read back and takes all eight pins at once,
+    // so every write carries a copy of the whole register: this pin, and `others` for the rest
+    // (bit n = 1: pin n high). 0, the default, holds them low -- what Waveshare's own driver
+    // does. The amp and the rail on one expander must give the same value (board_audio_check).
+    uint8_t others;
 } board_audio_ctl_t;
 
 typedef struct {

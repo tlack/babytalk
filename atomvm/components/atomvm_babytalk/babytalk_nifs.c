@@ -526,7 +526,8 @@ static term nif_tones(Context *ctx, int argc, term argv[])
     const term BLOOP = globalcontext_make_atom(ctx->global, "\x05" "bloop");
     const term FLAT = globalcontext_make_atom(ctx->global, "\x04" "flat");
     int hz[TONE_MAX_NOTES], ms[TONE_MAX_NOTES], level[TONE_MAX_NOTES], bloop[TONE_MAX_NOTES], n = 0, total_ms = 0;
-    for (term l = argv[0]; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
+    term l = argv[0];
+    for (; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
         term t = term_get_list_head(l);
         const int ar = term_is_tuple(t) ? term_get_tuple_arity(t) : 0;
         if (n == TONE_MAX_NOTES || ar < 2 || ar > 4 || !term_is_integer(term_get_tuple_element(t, 0))
@@ -546,7 +547,8 @@ static term nif_tones(Context *ctx, int argc, term argv[])
         bloop[n] = shape == BLOOP;
         total_ms += ms[n++];
     }
-    if (n == 0 || total_ms > TONE_MAX_MS || vol < 0 || vol > 100) RAISE_ERROR(BADARG_ATOM);
+    // the list has to end in []: a tail that isn't a list is a bad argument, not the end of one
+    if (!term_is_nil(l) || n == 0 || total_ms > TONE_MAX_MS || vol < 0 || vol > 100) RAISE_ERROR(BADARG_ATOM);
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + REF_WORDS) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     if (!claim_audio()) return error_tuple(&ctx->heap, atom(ctx->global, A_BUSY));
     const int samples = total_ms * TONE_RATE / 1000;
@@ -790,21 +792,23 @@ static term ok_int(Context *ctx, avm_int_t v)
     return t;
 }
 
-#define MAX_SPELLINGS 32
+#define MAX_SPELLINGS 32  // more: badarg, none of them installed
 
 static void free_all(char **s, int n)
 {
     for (int i = 0; i < n; i++) free(s[i]);
 }
 
-// phrase([Spelling :: binary() | string()]) -> {ok, Sequences}; [] clears the phrase
+// phrase([Spelling :: binary() | string()]) -> {ok, Sequences}; [] clears the phrase.
+// Up to MAX_SPELLINGS spellings, in a proper list.
 static term nif_phrase(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
     VALIDATE_VALUE(argv[0], term_is_list);
     char *s[MAX_SPELLINGS];
     int n = 0;
-    for (term l = argv[0]; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
+    term l = argv[0];
+    for (; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
         int ok = 0;
         char *str = n < MAX_SPELLINGS ? interop_term_to_string(term_get_list_head(l), &ok) : NULL;
         if (!ok || !str) {
@@ -813,6 +817,10 @@ static term nif_phrase(Context *ctx, int argc, term argv[])
             RAISE_ERROR(BADARG_ATOM);
         }
         s[n++] = str;
+    }
+    if (!term_is_nil(l)) {  // the list has to end in []: a tail that isn't a list is a bad argument
+        free_all(s, n);
+        RAISE_ERROR(BADARG_ATOM);
     }
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
         free_all(s, n);

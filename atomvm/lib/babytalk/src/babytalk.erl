@@ -159,8 +159,8 @@ speak(Text, Volume) ->
     end.
 
 %% Set the wake phrase to score each transcription against: one or more spellings of it
-%% (binaries or strings; only letters count). [] clears it. Returns the number of token
-%% sequences it expands to.
+%% (binaries or strings; only letters count), up to 32. [] clears it. Returns the number of
+%% token sequences it expands to.
 -spec phrase([binary() | string()]) -> {ok, non_neg_integer()} | {error, busy | no_memory}.
 phrase(_Spellings) -> erlang:nif_error(undefined).
 

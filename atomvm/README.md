@@ -397,7 +397,7 @@ io:format("~s (~p ms)~n", [Text, proplists:get_value(model_ms, Info)]).
 
 **`phrase(Spellings) -> {ok, Sequences} | {error, busy | no_memory | Code}`**
 Sets the wake phrase every later transcription's `score` is measured against: one or more
-spellings (binaries or strings; only letters count), `[]` to clear. Several spellings of how
+spellings (binaries or strings; only letters count; up to 32), `[]` to clear. Several spellings of how
 the model tends to hear the phrase work better than one (`../docs/MODELS.md` section 3,
 `export/kws.py`). Returns the number of token sequences they expand to. Opens the engine
 (and so maps the model) if needed.

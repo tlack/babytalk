@@ -79,8 +79,9 @@ collect(Ref, Want, Have, Acc) when Have >= Want ->
 collect(Ref, Want, Have, Acc) ->
     receive
         {babytalk_mic, Ref, Pcm} when is_binary(Pcm) -> collect(Ref, Want, Have + byte_size(Pcm), [Pcm | Acc]);
-        {babytalk_mic, Ref, Other} -> {error, Other}
-    after 5000 -> ok = ?MODULE:stop_listening(Ref), {error, timeout}
+        {babytalk_mic, Ref, {error, Code}} -> {error, Code};
+        {babytalk_mic, Ref, stopped} -> {error, stopped}
+    after 5000 -> ok = ?MODULE:stop_listening(Ref), drain(Ref), {error, timeout}
     end.
 
 %% up to the stream's last message

@@ -428,9 +428,10 @@ free only then. `stop_listening(Ref)`, with the `Ref` `listen/1` returned, ends 
 only (another process's, or one that has already ended: nothing happens). `stop_listening()`
 ends whoever's stream is running: for code that holds no `Ref` (a supervisor, a shell).
 
-**`record(Secs) -> {ok, Pcm} | {error, busy | timeout | term()}`**
+**`record(Secs) -> {ok, Pcm} | {error, busy | timeout | stopped | Code}`**
 Records `Secs` seconds (a number) and returns the PCM; `listen` + `stop_listening`
-underneath.
+underneath. A capture failure is `{error, Code}`; `{error, timeout}` after 5 s without
+audio; `{error, stopped}` if another process ended the stream (`stop_listening()`).
 
 **`rms(Pcm) -> 0..32768`**
 The root-mean-square level of 16-bit PCM, computed in C. Room noise is typically a few

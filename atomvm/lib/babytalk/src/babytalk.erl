@@ -221,7 +221,8 @@ reserve_at_boot(On) when is_boolean(On) ->
 %% audio_config/1 releases the old pins, brings the new board up and waits for it: ok, or
 %%   {error, busy}                    the mic or speaker is in use (stop listening first)
 %%   {error, {bad_value, Where}}      Where is [Section, Key] (e.g. [i2s, din]): not a valid
-%%                                    pin/value on this chip
+%%                                    pin/value on this chip; or [Section]: not a map (`none`
+%%                                    is for mic, speaker, amp and power only)
 %%   {error, {unknown_key, Where}}    a typo, e.g. [i2s, dat]
 %%   {error, {unknown_board, Name}}   no such preset (audio_presets/0 lists them)
 %%   {error, i2c_bus | switch | mic_codec | speaker_codec}   bring-up failed there (a wrong
@@ -302,12 +303,20 @@ merge_audio(Cfg, Changes) ->
                 false -> throw({unknown_key, [Section]});
                 {_, switch} -> Acc#{Section => New};
                 {_, Keys} ->
-                    NewMap = case New of none -> #{codec => none}; _ when is_map(New) -> New;
+                    NewMap = case New of none -> no_codec(Section, Keys); _ when is_map(New) -> New;
                                  _ -> throw({bad_value, [Section]}) end,
                     [throw({unknown_key, [Section, K]}) || K <- maps:keys(NewMap), not lists:member(K, Keys)],
                     Acc#{Section => maps:merge(maps:get(Section, Acc), NewMap)}
             end
         end, Cfg, Changes).
+
+%% A section given as `none` is "no mic" / "no speaker": it leaves the codec out, so only a
+%% section that has one takes it (for `amp` and `power`, `none` is a switch of their own).
+no_codec(Section, Keys) ->
+    case lists:member(codec, Keys) of
+        true -> #{codec => none};
+        false -> throw({bad_value, [Section]})
+    end.
 
 %% The NIF's tuple: I2C port, SDA, SCL, Hz; I2S port, MCLK, BCLK, WS, DOUT, DIN; mic codec,
 %% address, gain, slot; speaker codec, address; amp kind, address, pin, active_low; power the same

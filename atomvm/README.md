@@ -263,7 +263,7 @@ so a wrong pin or address shows immediately:
 |---|---|
 | `ok` | the chips answered and are set up |
 | `{error, {unknown_key, Where}}` | a key that doesn't exist, e.g. `[i2s, dat]` |
-| `{error, {bad_value, Where}}` | not a valid value, or not a valid pin on this chip (e.g. GPIO 53 on an S3): `[i2s, din]`, `[amp]` |
+| `{error, {bad_value, Where}}` | not a valid value, or not a valid pin on this chip (e.g. GPIO 53 on an S3): `[i2s, din]`, `[amp]`; or `[i2s]`, a section that isn't a map (`none` stands for `mic`, `speaker`, `amp` and `power` only) |
 | `{error, {unknown_board, Name}}` | no such preset |
 | `{error, i2c_bus}` | the I2C bus couldn't be opened on those pins |
 | `{error, switch}` | the amp or rail switch failed (an expander didn't answer) |

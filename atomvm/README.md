@@ -625,16 +625,17 @@ W = mmrt:pack({int8, Weights}, 64, 256),        % 64 outputs x 256 inputs
 | | -2 | the `model` partition doesn't hold a valid model image |
 | | -3 | no memory for the engine's buffers (internal RAM: check `heap_info/0`'s `pool_bytes`) |
 | | -4 | audio shorter than 10 ms or longer than 64 s |
+| | -5 | no memory for the transcript or its result message: the transcription is lost |
 | synthesis | -1 | nothing to say (no pronounceable words) |
 | | -2 | no arena for the voice (the engines' pool isn't available) |
-| | -3 | no memory for the resulting PCM |
+| | -3 | no memory for the resulting PCM (or the message carrying it) |
 | | -4 | this firmware was built without text to speech (no sanoTTS sources) |
 | mic / speaker | -1 | the I2C bus couldn't be opened (see `audio_config/1`), or the port is capturing |
 | | -2 | the amp or rail switch, or the DAC volume write, failed |
 | | -3 / -4 | the mic's / speaker's codec didn't answer |
 | | -5 / -6 / -7 | creating / starting / reading or writing the I2S channel failed (a pin conflict, or no DMA memory) |
 | | -8 | this board has no mic (for `listen`) or no speaker (for `play`) |
-| | -10 | no memory for a mic chunk |
+| | -10 | no memory for a mic chunk or another audio message |
 
 ## Build and flash
 

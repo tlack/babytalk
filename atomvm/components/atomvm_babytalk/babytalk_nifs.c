@@ -175,6 +175,22 @@ static void send_msg(const job_t *j, Heap *heap, term result)
 }
 #define MSG_WORDS (TUPLE_SIZE(3) + REF_WORDS)
 
+// {Tag, Ref, {error, Code}} to Pid from a heap on the stack: the answer when the message heap
+// itself could not be had (the heap-based senders free the heap they are given;
+// END_WITH_STACK_HEAP sweeps this one). Code is the sending function's own memory code: where
+// in it the memory ran out changes nothing for the caller.
+static void send_error_no_heap(int32_t pid, uint64_t ref, const char *tag, int code)
+{
+    GlobalContext *g = s_glb;
+    BEGIN_WITH_STACK_HEAP(MSG_WORDS + TUPLE_SIZE(2), err)
+    term msg = term_alloc_tuple(3, &err);
+    term_put_tuple_element(msg, 0, atom(g, tag));
+    term_put_tuple_element(msg, 1, term_from_ref_ticks(ref, &err));
+    term_put_tuple_element(msg, 2, error_tuple(&err, term_from_int(code)));
+    globalcontext_send_message_from_task(g, pid, NormalMessage, msg);
+    END_WITH_STACK_HEAP(err, g)
+}
+
 // Result: {ok, Text, Info} | {error, Code}
 static void send_transcript(const job_t *j, int rc, const stt_result_t *r)
 {
@@ -185,13 +201,18 @@ static void send_transcript(const job_t *j, int rc, const stt_result_t *r)
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, words) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "no memory for the result message");
+        send_error_no_heap(j->pid, j->ref, A_BABYTALK, -5);
         return;
     }
     term result;
+    term text = rc ? term_invalid_term() : term_create_uninitialized_binary(len, &heap, g);
+    if (!rc && UNLIKELY(term_is_invalid_term(text))) {  // the malloc for the transcript's binary failed
+        ESP_LOGE(TAG, "no memory for the transcript");
+        rc = -5;
+    }
     if (rc) {
         result = error_tuple(&heap, term_from_int(rc));
     } else {
-        term text = term_create_uninitialized_binary(len, &heap, g);
         memcpy((void *) term_binary_data(text), r->text, len);
         term span = term_alloc_tuple(2, &heap);
         term_put_tuple_element(span, 0, term_from_int(r->kw_start));
@@ -243,6 +264,7 @@ static void do_say(const job_t *j)
                                       + 5 * (CONS_SIZE + TUPLE_SIZE(2)) + 2 * FLOAT_SIZE + TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "no memory for the speech message");
         heap_caps_free(pcm);  // NULL when tts_say failed
+        send_error_no_heap(j->pid, j->ref, A_BABYTALK, -3);
         return;
     }
     term result;
@@ -313,6 +335,7 @@ static void send_audio(int32_t pid, uint64_t ref, const char *tag, size_t extra_
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, TUPLE_SIZE(3) + REF_WORDS + extra_words) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "no memory for an audio message");
+        send_error_no_heap(pid, ref, tag, -10);
         return;
     }
     term payload = fill(&heap, arg);

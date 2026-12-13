@@ -114,7 +114,11 @@ int board_audio_check(const board_audio_config_t *c)
     if (c->spk != BA_CODEC_NONE && c->spk != BA_CODEC_ES8311) return 15;
     if (spk && !addr_ok(c->spk_addr)) return 16;
     if (!ctl_ok(&c->amp)) return 17;
-    if (!ctl_ok(&c->power)) return 21;
+    if (!ctl_ok(&c->power)) return 22;
+    if (c->amp.kind == BA_CTL_CH32V003 && c->power.kind == BA_CTL_CH32V003 && c->amp.addr == c->power.addr
+        && c->amp.others != c->power.others) {
+        return 26;  // one expander, two ideas about its other pins
+    }
     return 0;
 }
 
@@ -156,7 +160,9 @@ static int rd(i2c_master_dev_handle_t d, uint8_t reg, uint8_t *val)
 
 // ------------------------------------------------------------------------------ switches
 // The CH32V003's output register (0x03) is write-only and takes all eight pins at once: keep
-// a shadow per expander.
+// a shadow per expander. It holds our pin and the board's levels for the others
+// (board_audio_ctl_t.others); the shadow starts over at board_audio_configure, which sets
+// every pin an output again.
 static struct {
     uint8_t addr, out;
     bool used;
@@ -183,12 +189,14 @@ static int ctl_set(const board_audio_ctl_t *c, bool on, bool setup)
     case BA_CTL_CH32V003: {
         i2c_master_dev_handle_t d = dev(c->addr);
         int i = ch_slot(c->addr);
-        if (i < 0) {  // first use: all eight pins outputs, all low
+        if (i < 0) {  // first use: all eight pins outputs; the copy starts with this pin off
             i = s_ch[0].used ? 1 : 0;
             if (s_ch[i].used || wr(d, 0x02, 0xFF)) return -1;
             s_ch[i].used = true;
             s_ch[i].addr = c->addr;
-            s_ch[i].out = 0;
+            // and the other pins as the board says (low unless it does): every write below
+            // carries them, so a driver sharing the expander can't hold one elsewhere
+            s_ch[i].out = (uint8_t) (c->others & ~(1 << c->pin));
         }
         uint8_t v = level ? (s_ch[i].out | (1 << c->pin)) : (s_ch[i].out & ~(1 << c->pin));
         if (wr(d, 0x03, v)) return -1;
@@ -333,7 +341,9 @@ int board_audio_init(int mic_gain)
     return 0;
 }
 
-void board_audio_configure(const board_audio_config_t *c)
+// Take the board in force down: the port freed, the amp and the rail off, the pins and the bus
+// given back. The configuration (s_cfg) stays.
+static void release(void)
 {
     board_audio_rx_stop();
     if (s_bus) {  // (only if we brought it up) amp and rail off, the pins and the bus given back
@@ -348,7 +358,28 @@ void board_audio_configure(const board_audio_config_t *c)
     if (s_bus && s_own_bus) i2c_del_master_bus(s_bus);
     s_bus = NULL;
     s_ready = 0;
+}
+
+// Take the board in force down, adopt `c` and bring it up at once. If `c` doesn't come up
+// (negative, board_audio_init's codes) nothing of it stays: it is taken down again and the
+// previous configuration is back in force, and up again if it was up.
+int board_audio_configure(const board_audio_config_t *c)
+{
+    const board_audio_config_t old = s_cfg;
+    const bool was_up = s_ready != 0;
+    release();
     s_cfg = *c;
+    int rc = board_audio_init(-1);
+    if (rc) {
+        ESP_LOGW(TAG, "the new board didn't come up (%d): back to the previous one", rc);
+        release();  // whatever of it was switched on: a rail, a bus, its pins
+        s_cfg = old;
+        if (was_up && board_audio_init(-1)) {
+            ESP_LOGE(TAG, "the previous board no longer comes up either: audio is down");
+            release();  // its pins too: the next listen or play tries it again from the start
+        }
+    }
+    return rc;
 }
 
 // ------------------------------------------------------------------------------ I2S

@@ -133,7 +133,7 @@ end
 receive do
   {:babytalk_mic, ^ref, chunk} -> IO.puts("level #{BabyTalk.rms(chunk)}")
 end
-BabyTalk.stop_listening()
+BabyTalk.stop_listening(ref)
 
 # A chime: {Hz, ms} notes, volume 70
 {:ok, ref} = BabyTalk.tones([{587, 90}, {0, 30}, {880, 140}], 70)
@@ -165,7 +165,7 @@ children = [
   MyApp.Responder,
   {BabyTalk.Listener, %{notify: MyApp.Responder, spellings: ["hey computer"], threshold: -21.0}}
 ]
-Supervisor.start_link(children, strategy: :rest_for_one)
+Supervisor.start_link(children, strategy: :one_for_all)
 ```
 
 The whole app, with a few commands: [`apps/voice_commands`](apps/voice_commands).
@@ -238,7 +238,7 @@ preset): `#{i2s => #{din => 21}}` keeps the other I2S pins. The full form, with 
   mic     => #{codec => es7210, address => 16#40, gain => default, slot => left},
   speaker => #{codec => es8311, address => 16#18},
   amp     => {ch32v003, 16#24, 4},
-  power   => {ch32v003, 16#24, 6}}
+  power   => {ch32v003, 16#24, 6, active_high, 16#07}}   % (the last two are optional: see below)
 ```
 
 | Key | Values |
@@ -251,10 +251,23 @@ preset): `#{i2s => #{din => 21}}` keeps the other I2S pins. The full form, with 
 | `mic.slot` | `left` or `right`: the I2S slot the mic is on |
 | `speaker.codec` | `es8311` or `none` (also: `speaker => none`) |
 | `address` | the chip's 7-bit I2C address |
-| `amp`, `power` | `none` · `{gpio, Pin}` · `{ch32v003, Addr, Pin}` · `{pca9555, Addr, Pin}`, each optionally with `active_low` as a last element: `{gpio, 46, active_low}` |
+| `amp`, `power` | `none` · `{gpio, Pin}` · `{ch32v003, Addr, Pin}` · `{pca9555, Addr, Pin}`, each optionally with `active_low` as a last element: `{gpio, 46, active_low}`; and for `ch32v003`, optionally the expander's other pins after that: `{ch32v003, 16#24, 6, active_high, 16#07}` (below) |
 
 With one ES8311 as both mic and speaker (same address in both), it's set up for both
 directions at once; an ES8311 as speaker only gets the DAC-only setup.
+
+**A CH32V003 expander carries every pin on every write.** Its output register can't be read
+back and takes all eight pins at once, so BabyTalk keeps a copy of it: its own pin (the amp,
+the rail) and the other pins, which it holds **low** unless the board says otherwise, as
+Waveshare's own driver does. So a camera, display or touch driver that holds one of them high
+loses it on BabyTalk's first `listen`, `play`, `tones` or `audio_config/1` call, and on every
+later one. To keep the other pins where they belong, give a `ch32v003` switch a fifth element,
+a bit map of their levels (bit N = pin N high): `{ch32v003, 16#24, 6, active_high, 16#07}`
+keeps pins 0..2 high. All eight pins are made outputs either way. The amp and the rail on one
+expander must give the same value (`{error, {bad_value, [power]}}` otherwise). On the
+S3-CAM the expander also carries the display connector's reset lines
+([notes](../docs/BOARD_WAVESHARE_S3_CAM.md), section 3.2), and the preset doesn't say: the
+display's driver has to take them back, or the app has to configure the levels.
 
 `audio_config/1` releases the old pins, brings the new board up right away and waits for it,
 so a wrong pin or address shows immediately:
@@ -263,7 +276,7 @@ so a wrong pin or address shows immediately:
 |---|---|
 | `ok` | the chips answered and are set up |
 | `{error, {unknown_key, Where}}` | a key that doesn't exist, e.g. `[i2s, dat]` |
-| `{error, {bad_value, Where}}` | not a valid value, or not a valid pin on this chip (e.g. GPIO 53 on an S3): `[i2s, din]`, `[amp]` |
+| `{error, {bad_value, Where}}` | not a valid value, or not a valid pin on this chip (e.g. GPIO 53 on an S3): `[i2s, din]`, `[amp]`; or `[i2s]`, a section that isn't a map (`none` stands for `mic`, `speaker`, `amp` and `power` only) |
 | `{error, {unknown_board, Name}}` | no such preset |
 | `{error, i2c_bus}` | the I2C bus couldn't be opened on those pins |
 | `{error, switch}` | the amp or rail switch failed (an expander didn't answer) |
@@ -271,6 +284,9 @@ so a wrong pin or address shows immediately:
 | `{error, busy}` | the mic or speaker is in use: stop listening first |
 | `{error, timeout}` | no answer from the audio task in 5 s |
 | `{error, custom_board}` | this firmware has its own C driver (below) |
+
+A configuration that doesn't come up is not kept: the board in force stays what it was
+(brought back up if it was up), and only the error is reported.
 
 In an OTP app, put the board in the listener's options instead (`audio => ...`, see
 [`babytalk_listener`](#babytalk_listener--babytalklistener)); it's applied before the listener first listens,
@@ -314,9 +330,12 @@ with a map) and one for the CrowPanel's PDM mic. What they taught us:
 The C side is deliberately small: NIFs start work and report back with **messages**, and the
 supervision, state and policy are Erlang.
 
-- **Nothing blocks a scheduler.** `transcribe/1` returns `{ok, Ref}` at once; inference runs
-  on a FreeRTOS task and the result arrives as `{babytalk, Ref, {ok, Text, Info}}`. AtomVM has
-  no dirty NIFs, and a scheduler must never block for a second.
+- **Nothing blocks a scheduler for long.** `transcribe/1` and `say/2` return `{ok, Ref}` at
+  once; the work runs on a FreeRTOS task and the result arrives as a message. AtomVM has no
+  dirty NIFs, and a scheduler must never block for a second. Three calls do run on the
+  calling scheduler, by design: `phrase/1` and `cache/1` (they open the engine and copy
+  weights: up to a few hundred ms) and `tones/2` (it renders the sound first: milliseconds
+  for a chime, tens for six seconds).
 - **One engine, one audio port.** Transcription and synthesis share one engine; the mic and
   the speaker share one I2S port. A second concurrent call gets `{error, busy}`, so put a
   single owner process in front of them, like the listener.
@@ -331,18 +350,28 @@ supervision, state and policy are Erlang.
   | message | *wake* (A5 -> D6) | records until 700 ms of quiet after speech (or 6 s) |
   | idle | *decoding* (G5 -> C5) | transcribes, reports `{command, Text}`, speaks any reply, then *ready* again |
 
-- `apps/listen_demo` shows the shape: a `rest_for_one` supervisor over a responder (the
+- `apps/listen_demo` shows the shape: a `one_for_all` supervisor over a responder (the
   subscriber, which answers "You said: ...") and the listener.
 
 ```
-listen_demo_sup (rest_for_one)
+listen_demo_sup (one_for_all)
 |-- listen_demo_responder    handle_info({babytalk_listener, {command, Text}}, ...) -> say/2
 `-- babytalk_listener        mic + speaker: wake -> message -> transcribe -> reply
 ```
 
-Put the listener under a supervisor: if the mic or the engine fails it crashes, and the
-restart re-opens everything. It traps exits, so its `terminate/2` releases the mic even when
-its supervisor shuts it down.
+Put the listener under a supervisor: if the mic fails it crashes, and the restart re-opens
+everything. It traps exits, so its `terminate/2` releases the mic even when its supervisor
+shuts it down (it stops its own stream by its `Ref`, never another process's). If another
+process stops that stream from under it (`stop_listening()`), the listener exits
+`{mic, stopped}` instead of sitting deaf. A wake phrase that can't be installed (`{phrase_error, Code}`: no model, or
+an unreadable one) or a mic that can't be opened (`{listen_error, Code}`) is reported rather
+than crashed on, and the listener waits for the app.
+
+**Use `one_for_all`** (as the apps do), not `rest_for_one`: AtomVM's `supervisor` has no
+`rest_for_one`. It accepts the option, but the first time any child ends (a crash, or a normal
+`babytalk_listener:stop/1`) the supervisor dies with `function_clause`, and with it the
+application. With `one_for_all` a child's end restarts both children in start order, which is
+what `rest_for_one` was for here: the responder is back before the listener sends it anything.
 
 ## API reference
 
@@ -353,7 +382,8 @@ Conventions for everything below:
 - **Async calls** return `{ok, Ref}` and later send the caller one message tagged with that
   `Ref`. The `_sync` variants wait for it.
 - **`{error, busy}`**: the engine or the audio port is taken (one user at a time).
-  **`{error, no_memory}`**: PSRAM for a copy of the input couldn't be allocated.
+  **`{error, no_memory}`**: PSRAM for a copy of the input couldn't be allocated, or the task
+  that does the work could not be started at boot (the board was out of memory then).
 - **Bad arguments** (wrong type, out of range) raise `badarg`, as BIFs do.
 - `Code` in `{error, Code}` is a negative integer from C: see [Error reference](#error-reference).
 
@@ -387,37 +417,48 @@ io:format("~s (~p ms)~n", [Text, proplists:get_value(model_ms, Info)]).
 
 **`phrase(Spellings) -> {ok, Sequences} | {error, busy | no_memory | Code}`**
 Sets the wake phrase every later transcription's `score` is measured against: one or more
-spellings (binaries or strings; only letters count), `[]` to clear. Several spellings of how
+spellings (binaries or strings; only letters count; up to 32), `[]` to clear. Several spellings of how
 the model tends to hear the phrase work better than one (`../docs/MODELS.md` section 3,
 `export/kws.py`). Returns the number of token sequences they expand to. Opens the engine
-(and so maps the model) if needed.
+(and so maps the model) if needed. Runs on the calling scheduler: the first call after boot
+can take a few hundred ms.
 
 **`cache(Bytes) -> {ok, Cached} | {error, busy | Code}`**
 Keeps up to `Bytes` of model weights in PSRAM (faster than reading them from flash: ~20 ms
 saved per MB per transcription). `0` releases them. Returns the bytes actually cached.
+Copies the weights on the calling scheduler, which takes a few hundred ms: call it once at
+start, not in the middle of a conversation.
 
 #### Microphone
 
-**`listen(ChunkMs) -> {ok, Ref} | {error, busy}`**
+**`listen(ChunkMs) -> {ok, Ref} | {error, busy | no_memory}`**
 Streams the mic to the caller in `ChunkMs` pieces (20..10000 ms), gapless, while
 transcriptions keep running:
 
 | Message | When |
 |---|---|
 | `{babytalk_mic, Ref, Pcm}` | every `ChunkMs` |
-| `{babytalk_mic, Ref, stopped}` | after `stop_listening/0` (the last message) |
+| `{babytalk_mic, Ref, stopped}` | after `stop_listening(Ref)` (the last message) |
 | `{babytalk_mic, Ref, {error, Code}}` | a capture failure (also the last message) |
 
 One listener at a time, and not while the speaker plays. The first 200 ms after starting
-are discarded (the ADC settling).
+are discarded (the ADC settling). The stream can't outlive its owner: if the listening
+process dies, the stream ends at the next chunk and the mic is released.
 
-**`stop_listening() -> ok`**
-Ends the stream after the current chunk. Wait for `stopped` before playing: the port is
-free only then.
+The chunks are binaries in PSRAM (`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` in
+`sdkconfig.babytalk`): the seconds of audio a listener holds while it waits for the wake
+phrase (4 s by default: 128 KB) don't come out of internal RAM, which WiFi and TLS need.
 
-**`record(Secs) -> {ok, Pcm} | {error, busy | timeout | term()}`**
+**`stop_listening(Ref) -> ok`**, **`stop_listening()`**
+Ends a stream after the current chunk. Wait for `stopped` before playing: the port is
+free only then. `stop_listening(Ref)`, with the `Ref` `listen/1` returned, ends that stream
+only (another process's, or one that has already ended: nothing happens). `stop_listening()`
+ends whoever's stream is running: for code that holds no `Ref` (a supervisor, a shell).
+
+**`record(Secs) -> {ok, Pcm} | {error, busy | timeout | stopped | Code}`**
 Records `Secs` seconds (a number) and returns the PCM; `listen` + `stop_listening`
-underneath.
+underneath. A capture failure is `{error, Code}`; `{error, timeout}` after 5 s without
+audio; `{error, stopped}` if another process ended the stream (`stop_listening()`).
 
 **`rms(Pcm) -> 0..32768`**
 The root-mean-square level of 16-bit PCM, computed in C. Room noise is typically a few
@@ -425,7 +466,7 @@ hundred, speech at arm's length 1000 and up.
 
 #### Text to speech
 
-**`say(Text) -> {ok, Ref} | {error, busy}`**, **`say(Text, #{length_scale => S})`**
+**`say(Text) -> {ok, Ref} | {error, busy | no_memory}`**, **`say(Text, #{length_scale => S})`**
 Starts synthesizing `Text` (English, iodata) with the sanoTTS `en_us_e12nano` voice; later
 `{babytalk, Ref, {ok, Pcm24k, Info} | {error, Code}}`. `S` is the pace: 1.0 = the voice's
 own, 1.1 = 10% slower (0.5..2.0). Shares the engine with transcription. Takes about a
@@ -450,8 +491,9 @@ from `say` already peaks at 77% of full scale, so much above ~80 it clips. The a
 only while playing. `{error, busy}` while listening.
 
 **`tones(Notes, Volume) -> {ok, Ref} | {error, busy | no_memory}`**
-Plays notes made on the board (chimes, cues); same messages and rules as `play/3`. Each note
-is `{Hz, Ms}`, `{Hz, Ms, Level}` or `{Hz, Ms, Level, Shape}`: Hz 0..8000 (0 = a rest), Ms >= 1,
+Plays notes made on the board (chimes, cues); same messages and rules as `play/3`. The PCM
+is rendered on the calling scheduler before playback starts. Each note
+is `{Hz, Ms}`, `{Hz, Ms, Level}` or `{Hz, Ms, Level, Shape}`: Hz 0..8000 (0 = a rest), Ms 1..6000,
 Level 0..100 (of the note's full loudness; default 100), Shape `flat` (steady, 8 ms edges;
 the default) or `bloop` (a soft rise then a natural fall, the pitch settling slightly: for
 ambient sounds). Up to 24 notes and 6 s per call.
@@ -525,7 +567,10 @@ Events arrive as `{babytalk_listener, Event}`:
 | `{command, Text}` | the message after the wake phrase (`<<>>` if nothing was understood) |
 | `{answer, Text}` | the answer to `ask/3` |
 | `{said, Text}` | `say/2` finished speaking `Text` |
-| `{error, Code}`, `{say_error, Code}`, `{play_error, Code}` | a wake-window transcription, a synthesis or a playback failed |
+| `{error, Code}` | a wake-window transcription failed |
+| `{say_error, Code}`, `{play_error, Code}` | speech couldn't be synthesized, or a sound couldn't be started or played (`say/2`, `tones/2`, `play/3` answering `{error, no_memory}`, say): it is skipped and the listener goes on |
+| `{phrase_error, Code}` | the wake phrase couldn't be installed: no `model` partition, or an unreadable one. The listener stays idle (mic off) until `wake_on/2` or `ask/3` |
+| `{listen_error, Code}` | the mic couldn't be opened (`listen/1` answering anything but `busy`): the listener stays idle, as with `phrase_error` |
 
 Calls (all casts, returning `ok`):
 
@@ -566,7 +611,7 @@ small networks, similarity search, filters.
 | `{int8, Bin}` | one signed byte per element |
 | `{int4, Bin}` | signed nibbles (-8..7), low nibble first, two per byte |
 | `{int32, Bin}` | little-endian int32 (accumulators) |
-| `{int8_m16 \| cb4_m16, Rows, Cols, MaxRowL1, Bin}` | a matrix packed by `pack/3` for the SIMD kernel, padded to multiples of 16. `Bin` is an ordinary binary: keep it, send it, or build it on the host |
+| `{int8_m16 \| cb4_m16, Rows, Cols, MaxRowL1, Bin}` | a matrix packed by `pack/3` for the SIMD kernel, padded to multiples of 16. `Bin` is an ordinary binary: keep it, send it, or build it on the host. `MaxRowL1` is the largest row sum of absolute weights, `max_r sum_c \|W[r][c]\|` (below) |
 
 | Call | Result |
 |---|---|
@@ -574,19 +619,26 @@ small networks, similarity search, filters.
 | `matvec(M, {int8, X})` | `{int32, _}`: Rows exact accumulators |
 | `matvec(M, {int8, X}, Shift)` | `{int8, _}`: sat8(round_half_up(acc >> Shift)); a negative Shift multiplies by 2^-Shift |
 | `matmul(M, {int8, Frames}, Shift)` | `Frames` holds T rows of Cols; the result T rows of Rows, each as `matvec/3`. Weights load once for all T rows: much faster than T `matvec` calls |
-| `dot(A, B)` | the exact dot product of two vectors of the same length, any element types |
+| `dot(A, B)` | the exact dot product of two vectors of the same length, any element types (with int32 elements the sum saturates at the 64-bit limit) |
 | `add(A, B)` | saturating elementwise sum, both int8 or both int32 |
 | `relu(V)` | int8 or int32 |
 | `requant({int32, _}, Shift)` | `{int8, _}`: sat8(round_half_up(V >> Shift)) |
 | `argmax(V)` | the 0-based index of the first largest element |
-| `top_k(V, K)` | the K largest as `[{Index, Value}]`, largest first, ties by lower index |
+| `top_k(V, K)` | the K largest as `[{Index, Value}]`, largest first, ties by lower index (K at most 4096) |
 | `to_int4({int8, _})` / `from_int4({int4, _})` | conversions (clamped to -8..7; an odd-length int4 vector gains a trailing 0) |
+
+**`MaxRowL1` is trusted.** `pack/3` computes it and it can't be checked afterwards without
+reading the whole matrix, so a matrix tuple built somewhere else (on the host, as
+`apps/mmrt_test/gen_vectors.py` does) has to carry the true value: the largest, over rows,
+of the sum of a row's weights in absolute value. It decides that the SIMD kernel's
+accumulators hold the result. One that is too small isn't detected: the kernel overflows and
+the result is wrong, with no error. One that is too large only costs speed.
 
 `matvec`/`matmul` use the SIMD unit when the accumulators provably fit its 20-bit lanes
 (`MaxRowL1 x max|x| < 2^19`; on the P4 also `Shift <= 13`) and an exact path otherwise (on
 the P4, row dot products on its vector unit): the results are identical either way. Calls run
 on the calling scheduler, so each is capped at 4M multiply-adds (a few ms): above that they
-raise `too_big`; split the work.
+raise `too_big`; split the work. For `top_k` the cap is on N x K.
 
 ```erlang
 W = mmrt:pack({int8, Weights}, 64, 256),        % 64 outputs x 256 inputs
@@ -604,16 +656,17 @@ W = mmrt:pack({int8, Weights}, 64, 256),        % 64 outputs x 256 inputs
 | | -2 | the `model` partition doesn't hold a valid model image |
 | | -3 | no memory for the engine's buffers (internal RAM: check `heap_info/0`'s `pool_bytes`) |
 | | -4 | audio shorter than 10 ms or longer than 64 s |
+| | -5 | no memory for the transcript or its result message: the transcription is lost |
 | synthesis | -1 | nothing to say (no pronounceable words) |
 | | -2 | no arena for the voice (the engines' pool isn't available) |
-| | -3 | no memory for the resulting PCM |
+| | -3 | no memory for the resulting PCM (or the message carrying it) |
 | | -4 | this firmware was built without text to speech (no sanoTTS sources) |
 | mic / speaker | -1 | the I2C bus couldn't be opened (see `audio_config/1`), or the port is capturing |
 | | -2 | the amp or rail switch, or the DAC volume write, failed |
 | | -3 / -4 | the mic's / speaker's codec didn't answer |
 | | -5 / -6 / -7 | creating / starting / reading or writing the I2S channel failed (a pin conflict, or no DMA memory) |
 | | -8 | this board has no mic (for `listen`) or no speaker (for `play`) |
-| | -10 | no memory for a mic chunk |
+| | -10 | no memory for a mic chunk or another audio message |
 
 ## Build and flash
 
@@ -705,8 +758,9 @@ for us, roughly in order of payoff:
   (from 16 and 10) gave the Pager 17 KB back, enough for the mic's DMA buffers.
 - Software AES for TLS (`CONFIG_MBEDTLS_HARDWARE_AES` off): hardware AES wants an internal
   DMA buffer for every TLS record, and fails when RAM is tight.
-- `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` (from 4096), so Erlang heaps and display widgets go
-  to PSRAM; display frame buffers in PSRAM.
+- `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256` (what `sdkconfig.babytalk` sets; ESP-IDF's default is
+  4096): a `malloc` above 256 bytes goes straight to PSRAM, so Erlang heaps, binaries and display
+  widgets live there; display frame buffers in PSRAM.
 - `CONFIG_BABYTALK_RESERVE_AT_BOOT=n`, and let the app opt in with `reserve_at_boot/1` (the
   Pager has a setting for it).
 - On a board with a screen, `CONFIG_BABYTALK_YIELD=y` and `babytalk_listener:hold/2` while
@@ -758,7 +812,8 @@ Apps that use WiFi need `gen_wifi_creds.sh <app dir>`, which writes a git-ignore
   84 KB arena shares the engine's internal SRAM pool with transcription. Playback: 0 DMA
   underruns.
 - **Internal RAM**: 116 KB free at start (after the engines' 84.5 KB pool is reserved), 42 KB
-  after WiFi joins, ~31 KB during inference.
+  after WiFi joins, ~31 KB during inference (measured before `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`
+  was lowered to 256).
 
 **Waveshare ESP32-P4-WIFI6** (360 MHz, PSRAM at 200 MHz): MMRT 256x256 int8 matvec 246 us
 (267 MMAC/s), matmul with 16 rows 1640 MMAC/s, int4 564 MMAC/s, 26/26 test vectors; 2 s of

@@ -3,23 +3,29 @@
 //
 //   babytalk:transcribe_nif(Pcm) -> {ok, Ref} | {error, busy | no_memory}
 //       then the caller gets {babytalk, Ref, {ok, Text, Info} | {error, Code}}
-//   babytalk:listen_nif(ChunkMs) -> {ok, Ref} | {error, busy}
+//   babytalk:listen_nif(ChunkMs) -> {ok, Ref} | {error, busy | no_memory}
 //       then {babytalk_mic, Ref, Pcm16Mono} every ChunkMs (the board's mic, 16 kHz, gapless)
-//       until stop_listening(), then {babytalk_mic, Ref, stopped}; or {babytalk_mic, Ref, {error, Code}}
-//   babytalk:stop_listening() -> ok
-//   babytalk:play_nif(Pcm16Mono, Rate, Volume) -> {ok, Ref} | {error, busy}
+//       until stop_listening() or stop_listening(Ref), then {babytalk_mic, Ref, stopped};
+//       or {babytalk_mic, Ref, {error, Code}}; or, with no last message, when the listening process
+//       is gone (checked before each chunk)
+//   babytalk:stop_listening() -> ok               ends whoever's stream is running
+//   babytalk:stop_listening_nif(Ref) -> ok        ends the stream Ref only (another's: nothing)
+//   babytalk:play_nif(Pcm16Mono, Rate, Volume) -> {ok, Ref} | {error, busy | no_memory}
 //       then {babytalk_play, Ref, done | {error, Code}} (the board's speaker)
-//   babytalk:tones_nif([{Hz, Ms [, Level [, flat | bloop]]}], Volume) -> {ok, Ref} | {error, busy}   (same messages as play)
+//   babytalk:tones_nif([{Hz, Ms [, Level [, flat | bloop]]}], Volume) -> {ok, Ref} | {error, busy | no_memory}
+//       (same messages as play)
 //   babytalk:rms(Pcm16Mono) -> Integer
-//   babytalk:say_nif(Text, LengthPermille) -> {ok, Ref} | {error, busy}
+//   babytalk:say_nif(Text, LengthPermille) -> {ok, Ref} | {error, busy | no_memory}
 //       then {babytalk, Ref, {ok, Pcm24kMono, Info} | {error, Code}} (sanoTTS)
 //   babytalk:phrase(Spellings) -> {ok, Sequences} | {error, busy | no_memory}
 //   babytalk:cache(Bytes) -> {ok, Cached} | {error, busy | Code}
 //   babytalk:info() -> [{Key, Value}]
 //   babytalk:heap_info() -> [{internal_free, B}, {internal_largest, B}, {psram_free, B}, {psram_largest, B},
 //                            {pool_bytes, B}]   (pool_bytes: 0 when the engines' block wasn't reserved at boot)
-//   babytalk:audio_config_nif(Tuple) -> {ok, Ref} | {error, busy | custom_board | {bad_field, N}}
+//   babytalk:audio_config_nif(Tuple) -> {ok, Ref} | {error, busy | no_memory | custom_board | {bad_field, N}}
 //       then {babytalk_audio, Ref, ok | {error, Code}}: the old pins released, the new board brought up
+//   ({error, no_memory}: a copy of the input couldn't be allocated, or the task that does the work
+//    could not be started at boot)
 //   babytalk:audio_current_nif() -> Tuple | undefined (custom board)
 //   babytalk:audio_presets_nif() -> [{Name, Tuple}]
 //       (Tuple: board_audio_config_t flattened, in babytalk.erl's order; the maps live in Erlang)
@@ -139,6 +145,10 @@ typedef struct {
 static GlobalContext *s_glb;
 static bool s_reserved;  // the SRAM pool was taken at boot
 static QueueHandle_t s_jobs;
+// Whether the worker task and its queue / the audio task and its semaphore exist. If the board
+// was out of memory when babytalk_init started them, they don't, and the calls that hand them
+// work answer {error, no_memory} (no_task): a FreeRTOS call on a NULL handle is a crash.
+static bool s_worker_up, s_audio_up;
 
 static term error_tuple(Heap *h, term reason)
 {
@@ -146,6 +156,13 @@ static term error_tuple(Heap *h, term reason)
     term_put_tuple_element(t, 0, ERROR_ATOM);
     term_put_tuple_element(t, 1, reason);
     return t;
+}
+
+// {error, no_memory} for a call whose task is missing
+static term no_task(Context *ctx)
+{
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    return error_tuple(&ctx->heap, atom(ctx->global, A_NO_MEMORY));
 }
 
 static term prop(Heap *h, term key, term val, term tail)
@@ -156,7 +173,10 @@ static term prop(Heap *h, term key, term val, term tail)
     return term_list_prepend(t, tail, h);
 }
 
-// {babytalk, Ref, Result} to the job's owner; the message is copied, then the heap freed
+// {babytalk, Ref, Result} to the job's owner; the message is copied, then the heap freed.
+// Heaps are always freed with memory_destroy_heap_from_task here: this runs on a task, not a
+// scheduler, and the plain memory_destroy_heap would decrement refc binaries itself (under
+// the refc list's write lock, contending with the schedulers) instead of queueing that for one.
 static void send_msg(const job_t *j, Heap *heap, term result)
 {
     GlobalContext *g = s_glb;
@@ -165,9 +185,25 @@ static void send_msg(const job_t *j, Heap *heap, term result)
     term_put_tuple_element(msg, 1, term_from_ref_ticks(j->ref, heap));
     term_put_tuple_element(msg, 2, result);
     globalcontext_send_message_from_task(g, j->pid, NormalMessage, msg);
-    memory_destroy_heap(heap, g);
+    memory_destroy_heap_from_task(heap, g);
 }
 #define MSG_WORDS (TUPLE_SIZE(3) + REF_WORDS)
+
+// {Tag, Ref, {error, Code}} to Pid from a heap on the stack: the answer when the message heap
+// itself could not be had (the heap-based senders free the heap they are given;
+// END_WITH_STACK_HEAP sweeps this one). Code is the sending function's own memory code: where
+// in it the memory ran out changes nothing for the caller.
+static void send_error_no_heap(int32_t pid, uint64_t ref, const char *tag, int code)
+{
+    GlobalContext *g = s_glb;
+    BEGIN_WITH_STACK_HEAP(MSG_WORDS + TUPLE_SIZE(2), err)
+    term msg = term_alloc_tuple(3, &err);
+    term_put_tuple_element(msg, 0, atom(g, tag));
+    term_put_tuple_element(msg, 1, term_from_ref_ticks(ref, &err));
+    term_put_tuple_element(msg, 2, error_tuple(&err, term_from_int(code)));
+    globalcontext_send_message_from_task(g, pid, NormalMessage, msg);
+    END_WITH_STACK_HEAP(err, g)
+}
 
 // Result: {ok, Text, Info} | {error, Code}
 static void send_transcript(const job_t *j, int rc, const stt_result_t *r)
@@ -179,13 +215,18 @@ static void send_transcript(const job_t *j, int rc, const stt_result_t *r)
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, words) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "no memory for the result message");
+        send_error_no_heap(j->pid, j->ref, A_BABYTALK, -5);
         return;
     }
     term result;
+    term text = rc ? term_invalid_term() : term_create_uninitialized_binary(len, &heap, g);
+    if (!rc && UNLIKELY(term_is_invalid_term(text))) {  // the malloc for the transcript's binary failed
+        ESP_LOGE(TAG, "no memory for the transcript");
+        rc = -5;
+    }
     if (rc) {
         result = error_tuple(&heap, term_from_int(rc));
     } else {
-        term text = term_create_uninitialized_binary(len, &heap, g);
         memcpy((void *) term_binary_data(text), r->text, len);
         term span = term_alloc_tuple(2, &heap);
         term_put_tuple_element(span, 0, term_from_int(r->kw_start));
@@ -237,6 +278,7 @@ static void do_say(const job_t *j)
                                       + 5 * (CONS_SIZE + TUPLE_SIZE(2)) + 2 * FLOAT_SIZE + TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "no memory for the speech message");
         heap_caps_free(pcm);  // NULL when tts_say failed
+        send_error_no_heap(j->pid, j->ref, A_BABYTALK, -3);
         return;
     }
     term result;
@@ -283,7 +325,8 @@ static void worker(void *arg)
 enum { AUDIO_LISTEN, AUDIO_PLAY, AUDIO_CONFIG };
 static SemaphoreHandle_t s_audio_go;
 static atomic_int s_audio_claimed;
-static atomic_int s_mic_on;  // 1 while a listener wants chunks
+static atomic_uint s_mic_on;  // 0 while nobody wants chunks; else the number of the stream that does
+static atomic_uint s_mic_streams;  // streams so far: where s_mic_on's numbers come from
 static struct {
     int kind;
     int32_t pid;
@@ -306,11 +349,12 @@ static void send_audio(int32_t pid, uint64_t ref, const char *tag, size_t extra_
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, TUPLE_SIZE(3) + REF_WORDS + extra_words) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "no memory for an audio message");
+        send_error_no_heap(pid, ref, tag, -10);
         return;
     }
     term payload = fill(&heap, arg);
     if (term_is_invalid_term(payload)) {
-        memory_destroy_heap(&heap, g);
+        memory_destroy_heap_from_task(&heap, g);
         return;
     }
     term msg = term_alloc_tuple(3, &heap);
@@ -318,7 +362,7 @@ static void send_audio(int32_t pid, uint64_t ref, const char *tag, size_t extra_
     term_put_tuple_element(msg, 1, term_from_ref_ticks(ref, &heap));
     term_put_tuple_element(msg, 2, payload);
     globalcontext_send_message_from_task(g, pid, NormalMessage, msg);
-    memory_destroy_heap(&heap, g);
+    memory_destroy_heap_from_task(&heap, g);
 }
 
 static term fill_atom(Heap *h, void *arg)
@@ -343,6 +387,14 @@ static term fill_chunk(Heap *h, void *arg)
 
 static const char *const A_DONE = "\x04" "done";
 
+// The number of the next stream: never 0 (that means nobody). stop_listening(Ref) ends only
+// the stream it names, and tells streams apart by this number, so two must not share one.
+static unsigned next_stream(void)
+{
+    unsigned n = atomic_fetch_add(&s_mic_streams, 1u) + 1u;
+    return n ? n : atomic_fetch_add(&s_mic_streams, 1u) + 1u;
+}
+
 static void audio_task(void *arg)
 {
     (void) arg;
@@ -352,9 +404,7 @@ static void audio_task(void *arg)
         const uint64_t ref = s_aj.ref;
 #ifndef CONFIG_BABYTALK_BOARD_CUSTOM
         if (s_aj.kind == AUDIO_CONFIG) {
-            board_audio_configure(&s_aj.cfg);
-            int rc = board_audio_init(MIC_GAIN);  // bring it up now: a wrong pin or address shows at once
-            if (rc) ESP_LOGW(TAG, "audio board: init failed (%d)", rc);
+            int rc = board_audio_configure(&s_aj.cfg);  // brought up now: a wrong pin or address shows at once
             atomic_store(&s_audio_claimed, 0);
             if (rc) send_audio(pid, ref, A_BABYTALK_AUDIO, TUPLE_SIZE(2), fill_error, &rc);
             else send_audio(pid, ref, A_BABYTALK_AUDIO, 0, fill_atom, (void *) "\x02" "ok");
@@ -373,13 +423,20 @@ static void audio_task(void *arg)
             continue;
         }
         if (!rc) rc = board_audio_rx_start();
+        bool gone = false;  // the listener's process ended without stop_listening()
         while (!rc && atomic_load(&s_mic_on)) {
+            if (!globalcontext_process_exists(s_glb, pid)) {  // nobody left to send chunks to
+                gone = true;
+                break;
+            }
             send_audio(pid, ref, A_BABYTALK_MIC, term_binary_heap_size((size_t) s_aj.frames * 2), fill_chunk, &rc);
         }
         board_audio_rx_stop();
         if (rc) ESP_LOGW(TAG, "mic failed: %d", rc);
+        else if (gone) ESP_LOGI(TAG, "the listening process is gone: mic released");
         atomic_store(&s_mic_on, 0);
         atomic_store(&s_audio_claimed, 0);
+        if (gone) continue;  // its last message would go to nobody
         if (rc) send_audio(pid, ref, A_BABYTALK_MIC, TUPLE_SIZE(2), fill_error, &rc);
         else send_audio(pid, ref, A_BABYTALK_MIC, 0, fill_atom, (void *) A_STOPPED);
     }
@@ -411,6 +468,7 @@ static term nif_transcribe(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(argv[0], term_is_binary);
     const size_t bytes = term_binary_size(argv[0]);
     if (bytes < 2 || bytes % 2) RAISE_ERROR(BADARG_ATOM);
+    if (UNLIKELY(!s_worker_up)) return no_task(ctx);
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2) + REF_WORDS, argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
@@ -432,6 +490,7 @@ static term nif_listen(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(argv[0], term_is_integer);
     const avm_int_t ms = term_to_int(argv[0]);
     if (ms < 20 || ms > 10000) RAISE_ERROR(BADARG_ATOM);
+    if (UNLIKELY(!s_audio_up)) return no_task(ctx);
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + REF_WORDS) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     if (!claim_audio()) return error_tuple(&ctx->heap, atom(ctx->global, A_BUSY));
     s_aj.kind = AUDIO_LISTEN;
@@ -439,7 +498,7 @@ static term nif_listen(Context *ctx, int argc, term argv[])
     const uint64_t ref = globalcontext_get_ref_ticks(ctx->global);
     s_aj.ref = ref;
     s_aj.frames = (int) ms * 16;
-    atomic_store(&s_mic_on, 1);
+    atomic_store(&s_mic_on, next_stream());  // publishes the job: s_aj is the audio task's to read now
     xSemaphoreGive(s_audio_go);
     term t = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(t, 0, OK_ATOM);
@@ -474,6 +533,7 @@ static term nif_play(Context *ctx, int argc, term argv[])
     const size_t bytes = term_binary_size(argv[0]);
     const avm_int_t rate = term_to_int(argv[1]), vol = term_to_int(argv[2]);
     if (bytes < 2 || bytes % 2 || rate < 8000 || rate > 48000 || vol < 0 || vol > 100) RAISE_ERROR(BADARG_ATOM);
+    if (UNLIKELY(!s_audio_up)) return no_task(ctx);
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2) + REF_WORDS, argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
@@ -507,7 +567,8 @@ static term nif_tones(Context *ctx, int argc, term argv[])
     const term BLOOP = globalcontext_make_atom(ctx->global, "\x05" "bloop");
     const term FLAT = globalcontext_make_atom(ctx->global, "\x04" "flat");
     int hz[TONE_MAX_NOTES], ms[TONE_MAX_NOTES], level[TONE_MAX_NOTES], bloop[TONE_MAX_NOTES], n = 0, total_ms = 0;
-    for (term l = argv[0]; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
+    term l = argv[0];
+    for (; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
         term t = term_get_list_head(l);
         const int ar = term_is_tuple(t) ? term_get_tuple_arity(t) : 0;
         if (n == TONE_MAX_NOTES || ar < 2 || ar > 4 || !term_is_integer(term_get_tuple_element(t, 0))
@@ -515,16 +576,21 @@ static term nif_tones(Context *ctx, int argc, term argv[])
             || (ar >= 3 && !term_is_integer(term_get_tuple_element(t, 2)))) {
             RAISE_ERROR(BADARG_ATOM);
         }
-        hz[n] = (int) term_to_int(term_get_tuple_element(t, 0));
-        ms[n] = (int) term_to_int(term_get_tuple_element(t, 1));
-        level[n] = ar >= 3 ? (int) term_to_int(term_get_tuple_element(t, 2)) : 100;
+        const avm_int_t h = term_to_int(term_get_tuple_element(t, 0)), d = term_to_int(term_get_tuple_element(t, 1));
+        const avm_int_t lv = ar >= 3 ? term_to_int(term_get_tuple_element(t, 2)) : 100;
         const term shape = ar == 4 ? term_get_tuple_element(t, 3) : FLAT;
         if (shape != BLOOP && shape != FLAT) RAISE_ERROR(BADARG_ATOM);
+        // each note is bounded before it is added: so the sum (24 notes at most) cannot overflow
+        if (h < 0 || h > 8000 || d < 1 || d > TONE_MAX_MS || lv < 0 || lv > 100) RAISE_ERROR(BADARG_ATOM);
+        hz[n] = (int) h;
+        ms[n] = (int) d;
+        level[n] = (int) lv;
         bloop[n] = shape == BLOOP;
-        if (hz[n] < 0 || hz[n] > 8000 || ms[n] < 1 || level[n] < 0 || level[n] > 100) RAISE_ERROR(BADARG_ATOM);
         total_ms += ms[n++];
     }
-    if (n == 0 || total_ms > TONE_MAX_MS || vol < 0 || vol > 100) RAISE_ERROR(BADARG_ATOM);
+    // the list has to end in []: a tail that isn't a list is a bad argument, not the end of one
+    if (!term_is_nil(l) || n == 0 || total_ms > TONE_MAX_MS || vol < 0 || vol > 100) RAISE_ERROR(BADARG_ATOM);
+    if (UNLIKELY(!s_audio_up)) return no_task(ctx);
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + REF_WORDS) != MEMORY_GC_OK)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     if (!claim_audio()) return error_tuple(&ctx->heap, atom(ctx->global, A_BUSY));
     const int samples = total_ms * TONE_RATE / 1000;
@@ -580,6 +646,7 @@ static term nif_say(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(argv[1], term_is_integer);
     const avm_int_t pace = term_to_int(argv[1]);
     if (pace < 500 || pace > 2000) RAISE_ERROR(BADARG_ATOM);
+    if (UNLIKELY(!s_worker_up)) return no_task(ctx);
     int ok = 0;
     char *text = interop_term_to_string(argv[0], &ok);  // binary, string or iolist
     if (!ok || !text) {
@@ -598,22 +665,37 @@ static term nif_say(Context *ctx, int argc, term argv[])
     return submit(ctx, &j);
 }
 
-// stop_listening() -> ok: the current chunk finishes, then {babytalk_mic, Ref, stopped}
+// stop_listening() -> ok: whoever is listening gets {babytalk_mic, Ref, stopped} after its current chunk
 static term nif_stop_listening(Context *ctx, int argc, term argv[])
 {
     UNUSED(ctx);
     UNUSED(argc);
     UNUSED(argv);
-    atomic_store(&s_mic_on, 0);
+    atomic_store(&s_mic_on, 0u);
+    return OK_ATOM;
+}
+
+// stop_listening(Ref) -> ok: the same, for the stream Ref only. While s_mic_on holds a stream's
+// number, s_aj.ref is that stream's Ref (the audio claim is released, and so s_aj is next
+// written, only after the number is cleared). So if the number is still the one read under
+// that Ref, the stream it names is the one running: clear it. If that stream has ended
+// meanwhile and another has started, the comparison fails, and the other's goes on.
+static term nif_stop_listening_ref(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_reference);
+    unsigned on = atomic_load(&s_mic_on);
+    if (on && s_aj.ref == term_to_ref_ticks(argv[0])) atomic_compare_exchange_strong(&s_mic_on, &on, 0u);
     return OK_ATOM;
 }
 
 // ------------------------------------------------------------------------------ audio board
 // The board configuration crosses as a flat tuple of integers (babytalk.erl turns it into
 // and from maps): I2C port, SDA, SCL, Hz; I2S port, MCLK, BCLK, WS, DOUT, DIN; mic codec,
-// address, gain, slot; speaker codec, address; amp kind, address, pin, active_low; power
-// the same. Pins -1 = unused.
-#define AUDIO_FIELDS 24
+// address, gain, slot; speaker codec, address; amp kind, address, pin, active_low, others;
+// power the same. Pins -1 = unused.
+#define AUDIO_FIELDS 26
 
 #ifndef CONFIG_BABYTALK_BOARD_CUSTOM
 static void ctl_to(avm_int_t *v, const board_audio_ctl_t *c)
@@ -622,6 +704,7 @@ static void ctl_to(avm_int_t *v, const board_audio_ctl_t *c)
     v[1] = c->addr;
     v[2] = c->pin;
     v[3] = c->active_low;
+    v[4] = c->others;
 }
 
 static void ctl_from(board_audio_ctl_t *c, const avm_int_t *v)
@@ -630,6 +713,7 @@ static void ctl_from(board_audio_ctl_t *c, const avm_int_t *v)
     c->addr = (uint8_t) v[1];
     c->pin = (int8_t) v[2];
     c->active_low = (int8_t) v[3];
+    c->others = (uint8_t) v[4];
 }
 
 static void cfg_to(avm_int_t *v, const board_audio_config_t *c)
@@ -638,14 +722,14 @@ static void cfg_to(avm_int_t *v, const board_audio_config_t *c)
                              c->dout, c->din, c->mic, c->mic_addr, c->mic_gain, c->mic_slot, c->spk, c->spk_addr};
     memcpy(v, a, sizeof(a));
     ctl_to(v + 16, &c->amp);
-    ctl_to(v + 20, &c->power);
+    ctl_to(v + 21, &c->power);
 }
 
 // 0, or the first field out of its type's range (1-based)
 static int cfg_from(board_audio_config_t *c, const avm_int_t *v)
 {
     for (int i = 0; i < AUDIO_FIELDS; i++) {
-        const avm_int_t lo = i == 3 ? 0 : -128, hi = i == 3 ? 10000000 : 255;
+        const avm_int_t lo = i == 3 || i == 20 || i == 25 ? 0 : -128, hi = i == 3 ? 10000000 : 255;
         if (v[i] < lo || v[i] > hi) return i + 1;
     }
     *c = (board_audio_config_t) {
@@ -654,7 +738,7 @@ static int cfg_from(board_audio_config_t *c, const avm_int_t *v)
         .dout = (int8_t) v[8], .din = (int8_t) v[9], .mic = (int8_t) v[10], .mic_addr = (int8_t) v[11],
         .mic_gain = (int8_t) v[12], .mic_slot = (int8_t) v[13], .spk = (int8_t) v[14], .spk_addr = (int8_t) v[15]};
     ctl_from(&c->amp, v + 16);
-    ctl_from(&c->power, v + 20);
+    ctl_from(&c->power, v + 21);
     return 0;
 }
 
@@ -696,6 +780,7 @@ static term nif_audio_config(Context *ctx, int argc, term argv[])
         term_put_tuple_element(t, 1, term_from_int(bad));
         return error_tuple(&ctx->heap, t);
     }
+    if (UNLIKELY(!s_audio_up)) return no_task(ctx);
     if (!claim_audio()) return error_tuple(&ctx->heap, atom(ctx->global, A_BUSY));
     s_aj.kind = AUDIO_CONFIG;
     s_aj.pid = ctx->process_id;
@@ -753,21 +838,23 @@ static term ok_int(Context *ctx, avm_int_t v)
     return t;
 }
 
-#define MAX_SPELLINGS 32
+#define MAX_SPELLINGS 32  // more: badarg, none of them installed
 
 static void free_all(char **s, int n)
 {
     for (int i = 0; i < n; i++) free(s[i]);
 }
 
-// phrase([Spelling :: binary() | string()]) -> {ok, Sequences}; [] clears the phrase
+// phrase([Spelling :: binary() | string()]) -> {ok, Sequences}; [] clears the phrase.
+// Up to MAX_SPELLINGS spellings, in a proper list.
 static term nif_phrase(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
     VALIDATE_VALUE(argv[0], term_is_list);
     char *s[MAX_SPELLINGS];
     int n = 0;
-    for (term l = argv[0]; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
+    term l = argv[0];
+    for (; term_is_nonempty_list(l); l = term_get_list_tail(l)) {
         int ok = 0;
         char *str = n < MAX_SPELLINGS ? interop_term_to_string(term_get_list_head(l), &ok) : NULL;
         if (!ok || !str) {
@@ -776,6 +863,10 @@ static term nif_phrase(Context *ctx, int argc, term argv[])
             RAISE_ERROR(BADARG_ATOM);
         }
         s[n++] = str;
+    }
+    if (!term_is_nil(l)) {  // the list has to end in []: a tail that isn't a list is a bad argument
+        free_all(s, n);
+        RAISE_ERROR(BADARG_ATOM);
     }
     if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
         free_all(s, n);
@@ -855,6 +946,7 @@ NIF(tones, nif_tones);
 NIF(rms, nif_rms);
 NIF(say, nif_say);
 NIF(stop_listening, nif_stop_listening);
+NIF(stop_listening_ref, nif_stop_listening_ref);
 NIF(phrase, nif_phrase);
 NIF(cache, nif_cache);
 NIF(info, nif_info);
@@ -869,7 +961,8 @@ static const struct {
 } NIFS[] = {
     {"transcribe_nif/1", &transcribe_nif}, {"listen_nif/1", &listen_nif}, {"play_nif/3", &play_nif},
     {"tones_nif/2", &tones_nif}, {"rms/1", &rms_nif}, {"say_nif/2", &say_nif},
-    {"stop_listening/0", &stop_listening_nif}, {"phrase/1", &phrase_nif}, {"cache/1", &cache_nif},
+    {"stop_listening/0", &stop_listening_nif}, {"stop_listening_nif/1", &stop_listening_ref_nif},
+    {"phrase/1", &phrase_nif}, {"cache/1", &cache_nif},
     {"info/0", &info_nif}, {"heap_info/0", &heap_info_nif},
     {"audio_config_nif/1", &audio_config_nif}, {"audio_current_nif/0", &audio_current_nif},
     {"audio_presets_nif/0", &audio_presets_nif},
@@ -928,10 +1021,16 @@ static void babytalk_init(GlobalContext *global)
 #else
     const UBaseType_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
 #endif
-    if (!s_jobs || !s_audio_go
-        || xTaskCreatePinnedToCoreWithCaps(worker, "babytalk", 12 * 1024, NULL, WORKER_PRIORITY, NULL, 1, caps) != pdPASS
-        || xTaskCreatePinnedToCoreWithCaps(audio_task, "babytalk_audio", 4 * 1024, NULL, 6, NULL, 1, caps) != pdPASS) {
-        ESP_LOGE(TAG, "could not start the babytalk tasks");
+    // Out of memory here: the NIFs that needed the task answer {error, no_memory} (s_*_up)
+    if (s_jobs && xTaskCreatePinnedToCoreWithCaps(worker, "babytalk", 12 * 1024, NULL, WORKER_PRIORITY, NULL, 1, caps) == pdPASS) {
+        s_worker_up = true;
+    } else {
+        ESP_LOGE(TAG, "could not start the worker task: transcribe/1 and say/2 answer {error, no_memory}");
+    }
+    if (s_audio_go && xTaskCreatePinnedToCoreWithCaps(audio_task, "babytalk_audio", 4 * 1024, NULL, 6, NULL, 1, caps) == pdPASS) {
+        s_audio_up = true;
+    } else {
+        ESP_LOGE(TAG, "could not start the audio task: listen/1, play/3, tones/2 and audio_config/1 answer {error, no_memory}");
     }
 }
 

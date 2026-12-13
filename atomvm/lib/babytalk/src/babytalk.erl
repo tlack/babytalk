@@ -5,13 +5,13 @@
 %% 0.2 s per second of audio and runs on its own task, so transcribe/1 returns at once and
 %% the result arrives as a message. One transcription at a time: others get {error, busy}.
 -module(babytalk).
--export([transcribe/1, transcribe_sync/2, listen/1, stop_listening/0, record/1,
+-export([transcribe/1, transcribe_sync/2, listen/1, stop_listening/0, stop_listening/1, record/1,
          say/1, say/2, say_sync/2, say_sync/3, play/2, play/3, tones/2, rms/1, speak/1, speak/2,
          phrase/1, cache/1, info/0, heap_info/0, reserve_at_boot/1,
          audio_config/0, audio_config/1, audio_preset/1, audio_presets/0]).
 %% AtomVM binds NIFs only to external calls (Module:Fun), so NIFs wrapped here are exported
 %% and called as ?MODULE:name_nif(...).
--export([transcribe_nif/1, listen_nif/1, say_nif/2, play_nif/3, tones_nif/2,
+-export([transcribe_nif/1, listen_nif/1, say_nif/2, play_nif/3, tones_nif/2, stop_listening_nif/1,
          audio_config_nif/1, audio_current_nif/0, audio_presets_nif/0]).
 
 -type info() :: [{score, float() | undefined} | {span, {integer(), integer()}} | {frames, integer()}
@@ -41,13 +41,23 @@ transcribe_nif(_Pcm) -> erlang:nif_error(undefined).
 %% Stream the board's microphone (see audio_config/1) to the caller, gapless, in
 %% ChunkMs pieces of 16 kHz mono PCM, while transcriptions keep running:
 %%   {babytalk_mic, Ref, Pcm}               every ChunkMs
-%%   {babytalk_mic, Ref, stopped}           after stop_listening/0 (the last message)
+%%   {babytalk_mic, Ref, stopped}           after stop_listening/1 (the last message)
 %%   {babytalk_mic, Ref, {error, Code}}     on a capture failure (also the last message)
-%% One listener at a time: others get {error, busy}.
--spec listen(pos_integer()) -> {ok, reference()} | {error, busy}.
+%% One listener at a time: others get {error, busy}. The stream can't outlive its owner: if the
+%% listening process dies, it ends at the next chunk and the mic is released.
+-spec listen(pos_integer()) -> {ok, reference()} | {error, busy | no_memory}.
 listen(ChunkMs) -> ?MODULE:listen_nif(ChunkMs).
 
 listen_nif(_ChunkMs) -> erlang:nif_error(undefined).
+
+%% End a stream after its current chunk (the owner then gets `stopped`). stop_listening(Ref),
+%% with the Ref listen/1 returned, ends that stream only: another process's, or one already
+%% ended, is left alone. stop_listening() ends whoever's stream is running: for a process that
+%% holds no Ref (a shell, a supervisor); anything that has one should use it.
+-spec stop_listening(reference()) -> ok.
+stop_listening(Ref) -> ?MODULE:stop_listening_nif(Ref).
+
+stop_listening_nif(_Ref) -> erlang:nif_error(undefined).
 
 -spec stop_listening() -> ok.
 stop_listening() -> erlang:nif_error(undefined).
@@ -62,15 +72,16 @@ record(Secs) ->
     end.
 
 collect(Ref, Want, Have, Acc) when Have >= Want ->
-    ok = ?MODULE:stop_listening(),
+    ok = ?MODULE:stop_listening(Ref),
     drain(Ref),
     <<Pcm:Want/binary, _/binary>> = iolist_to_binary(lists:reverse(Acc)),
     {ok, Pcm};
 collect(Ref, Want, Have, Acc) ->
     receive
         {babytalk_mic, Ref, Pcm} when is_binary(Pcm) -> collect(Ref, Want, Have + byte_size(Pcm), [Pcm | Acc]);
-        {babytalk_mic, Ref, Other} -> {error, Other}
-    after 5000 -> ok = ?MODULE:stop_listening(), {error, timeout}
+        {babytalk_mic, Ref, {error, Code}} -> {error, Code};
+        {babytalk_mic, Ref, stopped} -> {error, stopped}
+    after 5000 -> ok = ?MODULE:stop_listening(Ref), drain(Ref), {error, timeout}
     end.
 
 %% up to the stream's last message
@@ -87,9 +98,9 @@ drain(Ref) ->
 %% with 24 kHz mono PCM and Info = [{rate, 24000}, {phonemes, N}, {g2p_ms, F}, {synth_ms, F}].
 %% Shares the engine with transcription: one at a time ({error, busy}).
 %% Options: length_scale (1.0 = the voice's own pace; 1.1 = 10% slower, 0.5..2.0).
--spec say(iodata()) -> {ok, reference()} | {error, busy}.
+-spec say(iodata()) -> {ok, reference()} | {error, busy | no_memory}.
 say(Text) -> say(Text, #{}).
--spec say(iodata(), #{length_scale => float()}) -> {ok, reference()} | {error, busy}.
+-spec say(iodata(), #{length_scale => float()}) -> {ok, reference()} | {error, busy | no_memory}.
 say(Text, Opts) -> ?MODULE:say_nif(Text, round(maps:get(length_scale, Opts, 1.0) * 1000)).
 
 say_nif(_Text, _LengthPermille) -> erlang:nif_error(undefined).
@@ -115,7 +126,8 @@ play(Pcm, Rate, Volume) -> ?MODULE:play_nif(Pcm, Rate, Volume).
 
 play_nif(_Pcm, _Rate, _Volume) -> erlang:nif_error(undefined).
 
-%% Play sine notes, e.g. a chime: [{Hz, Ms}] (Hz 0 = a rest; up to 24 notes, 6 s), Volume
+%% Play sine notes, e.g. a chime: [{Hz, Ms}] (Hz 0 = a rest; up to 24 notes of 1..6000 ms each, 6 s
+%% in all), Volume
 %% 0..100. A note may also carry a Level (0..100 of its full loudness) and a Shape: flat (the
 %% default: steady, 8 ms edges) or bloop (a soft rise, then a natural fall to near silence,
 %% settling slightly in pitch -- for sounds meant to be ambient, not to call attention).
@@ -147,8 +159,8 @@ speak(Text, Volume) ->
     end.
 
 %% Set the wake phrase to score each transcription against: one or more spellings of it
-%% (binaries or strings; only letters count). [] clears it. Returns the number of token
-%% sequences it expands to.
+%% (binaries or strings; only letters count), up to 32. [] clears it. Returns the number of
+%% token sequences it expands to.
 -spec phrase([binary() | string()]) -> {ok, non_neg_integer()} | {error, busy | no_memory}.
 phrase(_Spellings) -> erlang:nif_error(undefined).
 
@@ -200,17 +212,25 @@ reserve_at_boot(On) when is_boolean(On) ->
 %%     mic => #{codec => es7210, address => 16#40, gain => default, slot => left},
 %%     speaker => #{codec => es8311, address => 16#18},
 %%     amp => {ch32v003, 16#24, 4},
-%%     power => {ch32v003, 16#24, 6}}
+%%     power => {ch32v003, 16#24, 6, active_high, 16#07}}
 %% Pins are GPIO numbers, or `none` (dout with no speaker, din with no mic, mclk if the
 %% codec makes its own clock). gain is the codec's own step (ES7210 0..14, ES8311 0..7, 6 dB
 %% each) or `default`; slot is the I2S slot the mic is on (left | right). An I2C bus that
 %% something else already opened on that port (a camera, a display) is shared, and its pins
 %% are whatever that driver set.
 %%
+%% A switch is none, {gpio, Pin}, {ch32v003 | pca9555, Addr, Pin}, with active_low as one
+%% more element where it isn't. A CH32V003's output register can't be read back and is written
+%% all eight pins at once, so every write also sets the expander's other pins: low unless a
+%% ch32v003 switch has a fifth element, a bit map of their levels (bit N = pin N high). The
+%% amp and the rail on one expander must give it the same value.
+%%
 %% audio_config/1 releases the old pins, brings the new board up and waits for it: ok, or
+%% an error (then the previous board is in force again). The errors:
 %%   {error, busy}                    the mic or speaker is in use (stop listening first)
 %%   {error, {bad_value, Where}}      Where is [Section, Key] (e.g. [i2s, din]): not a valid
-%%                                    pin/value on this chip
+%%                                    pin/value on this chip; or [Section]: not a map (`none`
+%%                                    is for mic, speaker, amp and power only)
 %%   {error, {unknown_key, Where}}    a typo, e.g. [i2s, dat]
 %%   {error, {unknown_board, Name}}   no such preset (audio_presets/0 lists them)
 %%   {error, i2c_bus | switch | mic_codec | speaker_codec}   bring-up failed there (a wrong
@@ -218,7 +238,8 @@ reserve_at_boot(On) when is_boolean(On) ->
 %%   {error, custom_board}            this firmware has its own audio driver
 -type switch() :: none | {gpio, non_neg_integer()} | {gpio, non_neg_integer(), active_low}
                 | {ch32v003 | pca9555, 0..127, non_neg_integer()}
-                | {ch32v003 | pca9555, 0..127, non_neg_integer(), active_low}.
+                | {ch32v003 | pca9555, 0..127, non_neg_integer(), active_low}
+                | {ch32v003, 0..127, non_neg_integer(), active_low | active_high, 0..255}.
 -type audio_config() :: #{board => atom(), i2c => map(), i2s => map(), mic => map() | none,
                           speaker => map() | none, amp => switch(), power => switch()}.
 
@@ -291,12 +312,20 @@ merge_audio(Cfg, Changes) ->
                 false -> throw({unknown_key, [Section]});
                 {_, switch} -> Acc#{Section => New};
                 {_, Keys} ->
-                    NewMap = case New of none -> #{codec => none}; _ when is_map(New) -> New;
+                    NewMap = case New of none -> no_codec(Section, Keys); _ when is_map(New) -> New;
                                  _ -> throw({bad_value, [Section]}) end,
                     [throw({unknown_key, [Section, K]}) || K <- maps:keys(NewMap), not lists:member(K, Keys)],
                     Acc#{Section => maps:merge(maps:get(Section, Acc), NewMap)}
             end
         end, Cfg, Changes).
+
+%% A section given as `none` is "no mic" / "no speaker": it leaves the codec out, so only a
+%% section that has one takes it (for `amp` and `power`, `none` is a switch of their own).
+no_codec(Section, Keys) ->
+    case lists:member(codec, Keys) of
+        true -> #{codec => none};
+        false -> throw({bad_value, [Section]})
+    end.
 
 %% The NIF's tuple: I2C port, SDA, SCL, Hz; I2S port, MCLK, BCLK, WS, DOUT, DIN; mic codec,
 %% address, gain, slot; speaker codec, address; amp kind, address, pin, active_low; power the same
@@ -322,25 +351,33 @@ enc(slot, left, _) -> 0;
 enc(slot, right, _) -> 1;
 enc(_, _, Where) -> throw({bad_value, Where}).
 
-switch_to(none, _) -> [0, 0, -1, 0];
-switch_to({gpio, Pin}, _) when is_integer(Pin) -> [1, 0, Pin, 0];
-switch_to({gpio, Pin, active_low}, _) when is_integer(Pin) -> [1, 0, Pin, 1];
-switch_to({Exp, Addr, Pin}, W) -> switch_to({Exp, Addr, Pin, active_high}, W);
-switch_to({Exp, Addr, Pin, Pol}, W) when is_integer(Addr), is_integer(Pin), (Pol =:= active_low orelse Pol =:= active_high) ->
-    Kind = case Exp of ch32v003 -> 2; pca9555 -> 3; _ -> throw({bad_value, [W]}) end,
-    [Kind, Addr, Pin, case Pol of active_low -> 1; active_high -> 0 end];
+switch_to(none, _) -> [0, 0, -1, 0, 0];
+switch_to({gpio, Pin}, _) when is_integer(Pin) -> [1, 0, Pin, 0, 0];
+switch_to({gpio, Pin, active_low}, _) when is_integer(Pin) -> [1, 0, Pin, 1, 0];
+switch_to({Exp, Addr, Pin}, W) -> switch_to({Exp, Addr, Pin, active_high, 0}, W);
+switch_to({Exp, Addr, Pin, Pol}, W) -> switch_to({Exp, Addr, Pin, Pol, 0}, W);
+switch_to({ch32v003, Addr, Pin, Pol, Others}, _) when is_integer(Addr), is_integer(Pin), is_integer(Others),
+                                                        Others >= 0, Others =< 255,
+                                                        (Pol =:= active_low orelse Pol =:= active_high) ->
+    [2, Addr, Pin, pol_bit(Pol), Others];
+switch_to({pca9555, Addr, Pin, Pol, 0}, _) when is_integer(Addr), is_integer(Pin),
+                                                 (Pol =:= active_low orelse Pol =:= active_high) ->
+    [3, Addr, Pin, pol_bit(Pol), 0];
 switch_to(_, W) -> throw({bad_value, [W]}).
+
+pol_bit(active_low) -> 1;
+pol_bit(active_high) -> 0.
 
 from_tuple(T) ->
     [I2cPort, Sda, Scl, Hz, I2sPort, Mclk, Bclk, Ws, Dout, Din, MicC, MicA, MicG, MicS, SpkC, SpkA,
-     AK, AA, AP, AL, PK, PA, PP, PL] = tuple_to_list(T),
+     AK, AA, AP, AL, AO, PK, PA, PP, PL, PO] = tuple_to_list(T),
     #{i2c => #{port => I2cPort, sda => Sda, scl => Scl, speed_hz => Hz},
       i2s => #{port => I2sPort, mclk => dec_pin(Mclk), bclk => Bclk, ws => Ws, dout => dec_pin(Dout),
                din => dec_pin(Din)},
       mic => #{codec => dec_codec(MicC), address => MicA, gain => case MicG of -1 -> default; G -> G end,
                slot => case MicS of 0 -> left; _ -> right end},
       speaker => #{codec => dec_codec(SpkC), address => SpkA},
-      amp => switch_from([AK, AA, AP, AL]), power => switch_from([PK, PA, PP, PL])}.
+      amp => switch_from([AK, AA, AP, AL, AO]), power => switch_from([PK, PA, PP, PL, PO])}.
 
 dec_pin(-1) -> none;
 dec_pin(P) -> P.
@@ -349,16 +386,21 @@ dec_codec(1) -> es7210;
 dec_codec(2) -> es8311;
 dec_codec(_) -> none.
 
-switch_from([0, _, _, _]) -> none;
-switch_from([1, _, Pin, 0]) -> {gpio, Pin};
-switch_from([1, _, Pin, 1]) -> {gpio, Pin, active_low};
-switch_from([K, Addr, Pin, Low]) ->
+switch_from([0, _, _, _, _]) -> none;
+switch_from([1, _, Pin, 0, _]) -> {gpio, Pin};
+switch_from([1, _, Pin, 1, _]) -> {gpio, Pin, active_low};
+switch_from([2, Addr, Pin, Low, Others]) when Others =/= 0 -> switch_pol(ch32v003, Addr, Pin, Low, Others);
+switch_from([K, Addr, Pin, Low, _]) ->
     Exp = case K of 2 -> ch32v003; _ -> pca9555 end,
-    case Low of 1 -> {Exp, Addr, Pin, active_low}; _ -> {Exp, Addr, Pin} end.
+    switch_pol(Exp, Addr, Pin, Low, none).
+
+switch_pol(Exp, Addr, Pin, Low, Others) ->
+    Pol = case Low of 1 -> active_low; _ -> active_high end,
+    case Others of none -> {Exp, Addr, Pin, Pol}; _ -> {Exp, Addr, Pin, Pol, Others} end.
 
 %% the C side's field number (1-based, board_audio_check) -> [Section, Key]
-field_path(N) when N >= 17, N =< 20 -> [amp];
-field_path(N) when N >= 21 -> [power];
+field_path(N) when N >= 17, N =< 21 -> [amp];
+field_path(N) when N >= 22 -> [power];
 field_path(N) ->
     lists:nth(N, [[i2c, port], [i2c, sda], [i2c, scl], [i2c, speed_hz],
                   [i2s, port], [i2s, mclk], [i2s, bclk], [i2s, ws], [i2s, dout], [i2s, din],

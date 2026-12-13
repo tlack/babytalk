@@ -16,7 +16,7 @@
 // NIF arguments are not GC roots unless passed as such: every NIF reads its inputs
 // before it allocates result terms (top_k re-fetches after a rooted GC).
 // Everything runs on the calling scheduler (no dirty NIFs in AtomVM), so each call is
-// capped at MMRT_SYNC_MAX_MACS multiply-adds; bigger work raises `too_big`.
+// capped at MMRT_SYNC_MAX_MACS multiply-adds (for top_k, N x K); bigger work raises `too_big`.
 #include <sdkconfig.h>
 #ifdef CONFIG_AVM_ENABLE_MMRT_NIFS
 
@@ -140,6 +140,10 @@ static bool get_mat(Context *ctx, term t, mat_t *m)
         || !term_is_any_integer(term_get_tuple_element(t, 3)) || !term_is_binary(bin)) {
         return false;
     }
+    // maxl1 is taken as given: it is what do_matmul decides the SIMD kernel on, and the
+    // truth of it can't be had for less than a pass over the weights. pack/3 computes it; a
+    // tuple built elsewhere has to carry a true bound (too large costs speed, too little is
+    // a wrong result).
     int64_t l1_64 = term_maybe_unbox_int64(term_get_tuple_element(t, 3));
     if (l1_64 < 0 || l1_64 > INT32_MAX) return false;
     l1 = (avm_int_t) l1_64;
@@ -330,9 +334,10 @@ static term do_matmul(Context *ctx, term mt, term xt, bool to_int32, avm_int_t s
     const size_t yb = to_int32 ? (size_t) m.rows * 4 : (size_t) T * (pie ? m.npad : m.rows);
     int8_t *xs = scratch(xb, true), *ws = scratch(wb, true), *ys = scratch(yb, false);
 #ifdef MMRT_S3
-    uint32_t *tab = m.fmt == M_CB4 ? malloc(1024) : NULL;
+    uint32_t *tab = m.fmt == M_CB4 ? (uint32_t *) scratch(1024, true) : NULL;
 #else
-    uint32_t *tab = m.fmt == M_CB4 ? malloc(MMRT_CB4_SCRATCH) : NULL;  // the pair tables (load_group)
+    // the pair tables (load_group); internal RAM like the other scratch, whatever malloc's rule
+    uint32_t *tab = m.fmt == M_CB4 ? (uint32_t *) scratch(MMRT_CB4_SCRATCH, true) : NULL;
 #endif
     if (!xs || !ws || !ys || (m.fmt == M_CB4 && !tab)) {
         heap_caps_free(xs);
@@ -432,7 +437,11 @@ static term nif_dot(Context *ctx, int argc, term argv[])
         }
         s += acc;
     } else {
-        for (size_t i = 0; i < a.n; i++) s += (int64_t) vec_at(&a, i) * vec_at(&b, i);
+        // A product of two int32 reaches 2^62, so the 64-bit sum can overflow: saturate there.
+        for (size_t i = 0; i < a.n; i++) {
+            const int64_t p = (int64_t) vec_at(&a, i) * vec_at(&b, i);
+            if (__builtin_add_overflow(s, p, &s)) s = p > 0 ? INT64_MAX : INT64_MIN;
+        }
     }
     term r = make_int(ctx, s);
     if (term_is_invalid_term(r)) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -510,6 +519,8 @@ static term nif_top_k(Context *ctx, int argc, term argv[])
     avm_int_t K;
     if (!get_vec(ctx, argv[0], &a) || !get_int(argv[1], 0, 4096, &K)) RAISE_ERROR(BADARG_ATOM);
     if ((size_t) K > a.n) K = (avm_int_t) a.n;
+    // N elements against a list of K: N * K at the worst (ascending input), so that is the cap
+    if ((uint64_t) a.n * (uint64_t) K > MMRT_SYNC_MAX_MACS) RAISE_ERROR(atom(ctx, A_TOO_BIG));
     uint32_t *idx = malloc(sizeof(uint32_t) * (K ? K : 1));
     if (!idx) RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     int n = 0;  // insertion into a sorted top list: O(N*K), fine for the K this is for

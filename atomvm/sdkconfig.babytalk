@@ -5,10 +5,12 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions-babytalk.csv"
 
-# PSRAM: malloc() above 4 KB goes there (Erlang heaps, big binaries); small blocks stay internal
+# PSRAM: malloc() above 256 bytes goes there (Erlang heaps, binaries: the mic's 4 KB chunks too,
+# seconds of which the listener holds); small blocks stay internal. ESP-IDF's default is 4096,
+# which puts every chunk in internal RAM first, where WiFi and TLS need it.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # Internal RAM is scarce: no Bluetooth

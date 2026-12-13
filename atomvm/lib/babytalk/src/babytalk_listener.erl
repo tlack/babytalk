@@ -16,6 +16,14 @@
 %%   {babytalk_listener, {command, Text}}        the message after it
 %%   {babytalk_listener, {answer, Text}}         the answer to ask/3
 %%   {babytalk_listener, {said, Text}}           say/2 finished speaking Text
+%%   {babytalk_listener, {phrase_error, Code}}  the wake phrase couldn't be installed (no
+%%                                               model, or an unreadable one): the listener
+%%                                               waits (mic off) for wake_on/2 or ask/3
+%%   {babytalk_listener, {listen_error, Code}}  the mic couldn't be opened (anything but a
+%%                                               busy port): the listener waits, as above
+%%   {babytalk_listener, {say_error | play_error, Code}}
+%%                                               speech couldn't be synthesized or started,
+%%                                               or played (the sound is skipped)
 %% After a {command, _} the subscriber may answer with say/2 within reply_ms; then (or
 %% right away if it doesn't) the ready chime plays and wake listening resumes.
 %%
@@ -24,7 +32,9 @@
 %% the wake loop. With no spellings at start, the listener chimes and waits: an app can
 %% enroll a wake phrase first (apps/wakeword_demo).
 %%
-%% Put it under a supervisor: if the mic or the engine fails, it crashes and restarts clean.
+%% Put it under a supervisor: if the mic fails, it crashes and restarts clean. A wake phrase
+%% that can't be installed is reported ({phrase_error, Code}) and the listener waits for the
+%% next wake_on/2 or ask/3.
 %% Options (map): notify (required); audio (the board's mic and speaker, as
 %% babytalk:audio_config/1 takes it: a preset name or a map; default: leave the board in use
 %% alone); spellings ([binary()], [] = no wake phrase);
@@ -39,8 +49,11 @@
 %% times the noise floor, and at least vad_min, 200 RMS).
 %%
 %% The listener traps exits, so when its owner goes (a supervisor shutting down, a crash) its
-%% terminate/2 still runs and the mic is released; otherwise the stream would keep the audio
-%% claimed and the next listener would get {error, busy} forever.
+%% terminate/2 still runs and stops the listener's own stream, by its Ref (never another
+%% process's). Should someone stop it from outside anyway (babytalk:stop_listening/0 from
+%% another process), the listener gets `stopped` while it believes the mic is open: it exits
+%% {mic, stopped} then, so that its supervisor restarts it with the mic, rather than sitting
+%% deaf.
 -module(babytalk_listener).
 -behaviour(gen_server).
 -export([start_link/1, start_link/2, stop/1, say/2, chime/2, chime/3, ask/3, wake_on/2, hold/2, sentences/1]).
@@ -149,6 +162,8 @@ handle_info({babytalk_mic, Ref, Pcm}, #st{mic = {stopping, Ref}} = St) when is_b
     {noreply, St};
 handle_info({babytalk_mic, Ref, stopped}, #st{mic = {stopping, Ref}} = St) ->
     {noreply, pump(St#st{mic = none})};
+handle_info({babytalk_mic, Ref, stopped}, #st{mic = {on, Ref}}) ->
+    exit({mic, stopped});                               % stopped from outside: start over, mic and all
 handle_info({babytalk_mic, _Ref, {error, E}}, _St) ->
     exit({mic, E});
 %% ---- transcriptions
@@ -170,8 +185,12 @@ handle_info(retry_decode, #st{decoding = {pending, Pcm}} = St) ->
 handle_info({babytalk, Ref, Result}, #st{out_ref = {say, Ref, {say, _, _} = Item}} = St) ->
     case Result of
         {ok, Pcm, Info} ->
-            {ok, P} = babytalk:play(Pcm, proplists:get_value(rate, Info), maps:get(voice_volume, St#st.opts)),
-            {noreply, St#st{out_ref = {play, P, Item}}};
+            case babytalk:play(Pcm, proplists:get_value(rate, Info), maps:get(voice_volume, St#st.opts)) of
+                {ok, P} -> {noreply, St#st{out_ref = {play, P, Item}}};
+                {error, E} ->                     % the speech is lost; on with the queue
+                    notify(St, {play_error, E}),
+                    {noreply, pump(St#st{out_ref = none})}
+            end;
         {error, E} ->
             notify(St, {say_error, E}),
             {noreply, pump(St#st{out_ref = none})}
@@ -186,14 +205,21 @@ handle_info({babytalk_play, Ref, Result}, #st{out_ref = {play, Ref, Item}} = St)
     {noreply, pump(St#st{out_ref = none})};
 handle_info(retry_output, St) ->
     {noreply, pump(St)};
-%% no reply came after a command: chime and listen again
-handle_info({resume, Token}, #st{resume = Token, awaiting_reply = true, out = [], out_ref = none} = St) ->
+%% no reply came after a command: chime and listen again -- once what the app has playing or
+%% queued (a chime of its own, longer than reply_ms) has finished, not instead of it
+handle_info({resume, Token}, #st{resume = Token, awaiting_reply = true} = St) ->
     {noreply, output([cue(ready)], wake, St#st{awaiting_reply = false})};
 handle_info(_Stale, St) ->
     {noreply, St}.
 
-terminate(_Reason, _St) ->
-    babytalk:stop_listening().
+%% Our stream, if one is running or still stopping, ends here (by its Ref: never another
+%% process's). One that outlives us anyway is ended by the NIF, once it finds us gone.
+terminate(_Reason, #st{mic = M}) ->
+    case M of
+        {on, Ref} -> babytalk:stop_listening(Ref);
+        {stopping, Ref} -> babytalk:stop_listening(Ref);
+        none -> ok
+    end.
 
 %% ---------------------------------------------------------------------------- output queue
 
@@ -231,7 +257,7 @@ output(Items, Then, St) ->
 output1(Items, Then, #st{out = Out} = St) ->
     St2 = St#st{out = Out ++ Items, then = Then, phase = idle},
     case St2#st.mic of
-        {on, Ref} -> ok = babytalk:stop_listening(), St2#st{mic = {stopping, Ref}};
+        {on, Ref} -> ok = babytalk:stop_listening(Ref), St2#st{mic = {stopping, Ref}};
         {stopping, _} -> St2;
         none -> pump(St2)
     end.
@@ -249,9 +275,11 @@ pump(#st{out = [Item | Rest], opts = Opts} = St) ->
               end,
     case Started of
         {Kind, {ok, Ref}} -> St#st{out = Rest, out_ref = {Kind, Ref, Item}};
-        {_, {error, busy}} ->                   % a transcription is finishing
+        {_, {error, busy}} ->                   % the audio port is taken (a stream still stopping): try again
             erlang:send_after(50, self(), retry_output),
-            St
+            St;
+        {say, {error, E}} -> notify(St, {say_error, E}), pump(St#st{out = Rest});   % it couldn't be started
+        {play, {error, E}} -> notify(St, {play_error, E}), pump(St#st{out = Rest})
     end.
 
 enter(idle, St) ->
@@ -259,21 +287,28 @@ enter(idle, St) ->
 enter(wake, #st{phrase = Spellings} = St) when Spellings =/= none ->
     case babytalk:phrase(Spellings) of             % install the new wake phrase first
         {ok, _} -> enter(wake, St#st{phrase = none});
-        {error, busy} -> erlang:send_after(50, self(), retry_output), St
+        {error, busy} -> erlang:send_after(50, self(), retry_output), St;  % a job is finishing: try again
+        {error, Code} ->                          % no model, or an unreadable one: not ours to fix
+            notify(St, {phrase_error, Code}), St#st{phase = idle}
     end;
 enter({message, Kind, Fixed}, St) ->
     listen(message, St#st{msg_kind = Kind, msg_fixed = Fixed});
 enter(wake, St) ->
-    listen(wake, St).
+    listen(wake, St);
+%% a say or a chime during the message: back to recording it (the part before is dropped)
+enter(message, St) ->
+    listen(message, St).
 
 listen(Phase, #st{opts = #{chunk_ms := C}} = St) ->
     case babytalk:listen(C) of
         {ok, Ref} ->
             St#st{phase = Phase, mic = {on, Ref}, win = [], win_bytes = 0, last = now_ms(),
                   msg = [], msg_bytes = 0, voiced = false, quiet = 0, peak = 0, levels = []};
-        {error, busy} ->
+        {error, busy} ->                       % the port is taken: try again
             erlang:send_after(50, self(), retry_output),
-            St
+            St;
+        {error, E} ->                           % reported; the app decides what's next
+            notify(St, {listen_error, E}), St#st{phase = idle}
     end.
 
 %% ---------------------------------------------------------------------------- listening

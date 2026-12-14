@@ -1,0 +1,10 @@
+%{
+  "atomvm": {:hex, :atomvm, "0.7.0-beta.0", "32325caa6882e3936817f0161bf2c55071cd990beef2a78d36e659576e931c8d", [:rebar3], [], "hexpm", "2244e40b11ba1231afed7c94c6ff158a6d394b72a4715fa313b941904ab8dc43"},
+  "atomvm_packbeam": {:hex, :atomvm_packbeam, "0.8.3", "c0f8a04ce3a9f66cf2987cb99d7d771b71c2742faf55e012b4b72c1668c6c68d", [:rebar3], [], "hexpm", "b6ea180c5070b65a4d08706bbf22ba9c7ffdf9c083c2f61771eea3d2b6560a18"},
+  "cc_precompiler": {:hex, :cc_precompiler, "0.1.11", "8c844d0b9fb98a3edea067f94f616b3f6b29b959b6b3bf25fee94ffe34364768", [:mix], [{:elixir_make, "~> 0.7", [hex: :elixir_make, repo: "hexpm", optional: false]}], "hexpm", "3427232caf0835f94680e5bcf082408a70b48ad68a5f5c0b02a3bea9f3a075b9"},
+  "elixir_make": {:hex, :elixir_make, "0.10.1", "f5a44ab6b48421de1c4fd33c147e22cd2f82fd86e8a9a4d24809d466cad63c5e", [:mix], [], "hexpm", "ce1eaa234bc87f0279718e793fd6f8ad35b4e8ee8d412329e3879eee8d40adba"},
+  "exatomvm": {:git, "https://github.com/atomvm/exatomvm.git", "14c293b4d9ed2b31c252d6bdd5e94bb1b08b61fe", []},
+  "fine": {:hex, :fine, "0.2.0", "71d9ff9fa69a4167cff1f6e9fd3350ab8e45d26b52f484c6d6514194b594df02", [:mix], [], "hexpm", "6f69a9e8dadbfd017b27f611b000362870683ae65f28aec904f36ec4c5058db5"},
+  "pythonx": {:hex, :pythonx, "0.4.12", "a8aaa8e86499e77d4d2550479485f3dcb15dae2172c1feb6eed3e368e9ca5e9c", [:make, :mix], [{:cc_precompiler, "~> 0.1", [hex: :cc_precompiler, repo: "hexpm", optional: false]}, {:elixir_make, "~> 0.9", [hex: :elixir_make, repo: "hexpm", optional: false]}, {:fine, "~> 0.1.2 or ~> 0.2.0", [hex: :fine, repo: "hexpm", optional: false]}, {:flame, "~> 0.5", [hex: :flame, repo: "hexpm", optional: true]}], "hexpm", "ee510686c4ee8c5858790fe98e1abdd0b4eeaf44e3fddd3447e9694e0b013699"},
+  "uf2tool": {:hex, :uf2tool, "1.1.0", "7091931234ca5a256b66ea691983867d51229798622d083f85c1ad779798a734", [:rebar3], [], "hexpm", "1a7e5ca7ef3d19c7a0b0acf3db804b3188e0980884acffa13fd57d733507b73d"},
+}

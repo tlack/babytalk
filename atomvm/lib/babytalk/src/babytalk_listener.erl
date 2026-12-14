@@ -19,6 +19,11 @@
 %% After a {command, _} the subscriber may answer with say/2 within reply_ms; then (or
 %% right away if it doesn't) the ready chime plays and wake listening resumes.
 %%
+%% Mute: mute/1 and unmute/1 (and the `muted' option) gate everything the listener plays --
+%% speech and chimes alike -- to volume 0. The mic and the dialog keep running (transcripts
+%% still arrive, {said, _} still reports), so a muted device is deaf to nothing and says
+%% nothing: exactly the DAC's mute, exercised end to end.
+%%
 %% Dialogs: ask/3 speaks a prompt, chimes, records the answer and reports {answer, Text}; the
 %% listener then waits (mic off) for the next call. wake_on/2 sets the wake phrase and starts
 %% the wake loop. With no spellings at start, the listener chimes and waits: an app can
@@ -36,14 +41,16 @@
 %% vad (true: only score a window when something louder than the room was heard since the
 %% last score -- a transcription takes 0.3-1.5 s of both cores, and scoring silence every
 %% second can keep the chip busy for good on slower boards); vad_factor (2: "louder" = this
-%% times the noise floor, and at least vad_min, 200 RMS).
+%% times the noise floor, and at least vad_min, 200 RMS); muted (false: start muted --
+%% nothing plays until unmute/1, speech and chimes alike, mic and transcripts unaffected).
 %%
 %% The listener traps exits, so when its owner goes (a supervisor shutting down, a crash) its
 %% terminate/2 still runs and the mic is released; otherwise the stream would keep the audio
 %% claimed and the next listener would get {error, busy} forever.
 -module(babytalk_listener).
 -behaviour(gen_server).
--export([start_link/1, start_link/2, stop/1, say/2, chime/2, chime/3, ask/3, wake_on/2, hold/2, sentences/1]).
+-export([start_link/1, start_link/2, stop/1, say/2, chime/2, chime/3, ask/3, wake_on/2, hold/2, sentences/1,
+         mute/1, unmute/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(CUES, #{ready => [{587, 90}, {0, 30}, {880, 140}],      % D5 -> A5
@@ -68,6 +75,7 @@
              msg_fixed = none,   % none | ms: record exactly this long (ask/3's #{ms => _})
              phrase = none,      % none | spellings to install before the next wake phase
              awaiting_reply = false,    % a command was reported: a say/2 is its reply
+             muted = false,      % true: everything played is at volume 0 (mute/1, `muted' opt)
              held_until = 0}).          % no wake scoring before this (hold/2)
 
 start_link(Opts) -> gen_server:start_link(?MODULE, Opts, []).
@@ -97,14 +105,21 @@ wake_on(Server, Spellings) -> gen_server:cast(Server, {wake_on, Spellings}).
 %% would only take the cores from them. Each call sets it anew.
 hold(Server, Ms) -> gen_server:cast(Server, {hold, Ms}).
 
+%% Silence everything the listener plays -- speech and chimes alike -- until unmute/1. The
+%% mic and the dialog keep running: transcripts still arrive, {said, _} still reports.
+mute(Server) -> gen_server:cast(Server, mute).
+
+%% ... and speak again (speech and chimes at their own volumes).
+unmute(Server) -> gen_server:cast(Server, unmute).
+
 init(Opts0) ->
     Opts = maps:merge(#{spellings => [], threshold => -21.0, window_ms => 4000, every_ms => 1000,
                         silence_ms => 700, max_message_ms => 6000, reply_ms => 1500,
                         chunk_ms => 125, cues => true, cue_volume => 70, voice_volume => 76,
-                        length_scale => 1.10, greeting => none,
+                        length_scale => 1.10, greeting => none, muted => false,
                         vad => true, vad_factor => 2, vad_min => 200}, Opts0),
     process_flag(trap_exit, true),
-    St = #st{opts = Opts},
+    St = #st{opts = Opts, muted = maps:get(muted, Opts, false)},
     case maps:get(audio, Opts, none) of
         none -> start(St);
         Board ->
@@ -140,6 +155,8 @@ handle_cast({hold, Ms}, St) when is_integer(Ms) ->
     {noreply, St#st{held_until = now_ms() + Ms}};
 handle_cast({wake_on, Spellings}, St) ->
     {noreply, output([cue(ready)], wake, St#st{phrase = Spellings, awaiting_reply = false})};
+handle_cast(mute, St) -> {noreply, St#st{muted = true}};
+handle_cast(unmute, St) -> {noreply, St#st{muted = false}};
 handle_cast(_Msg, St) -> {noreply, St}.
 
 %% ---- microphone
@@ -170,7 +187,8 @@ handle_info(retry_decode, #st{decoding = {pending, Pcm}} = St) ->
 handle_info({babytalk, Ref, Result}, #st{out_ref = {say, Ref, {say, _, _} = Item}} = St) ->
     case Result of
         {ok, Pcm, Info} ->
-            {ok, P} = babytalk:play(Pcm, proplists:get_value(rate, Info), maps:get(voice_volume, St#st.opts)),
+            {ok, P} = babytalk:play(Pcm, proplists:get_value(rate, Info),
+                                   vol(maps:get(voice_volume, St#st.opts), St)),
             {noreply, St#st{out_ref = {play, P, Item}}};
         {error, E} ->
             notify(St, {say_error, E}),
@@ -242,9 +260,11 @@ pump(#st{mic = M} = St) when M =/= none -> St;
 pump(#st{out = [], then = Then} = St) -> enter(Then, St);
 pump(#st{out = [Item | Rest], opts = Opts} = St) ->
     Started = case Item of
-                  {cue, Name} -> {play, babytalk:tones(maps:get(Name, ?CUES), maps:get(cue_volume, Opts))};
-                  {tones, Notes, cue} -> {play, babytalk:tones(Notes, maps:get(cue_volume, Opts))};
-                  {tones, Notes, Vol} -> {play, babytalk:tones(Notes, Vol)};
+                  {cue, Name} -> {play, babytalk:tones(maps:get(Name, ?CUES),
+                                                       vol(maps:get(cue_volume, Opts), St))};
+                  {tones, Notes, cue} -> {play, babytalk:tones(Notes,
+                                                               vol(maps:get(cue_volume, Opts), St))};
+                  {tones, Notes, Vol} -> {play, babytalk:tones(Notes, vol(Vol, St))};
                   {say, Text, _} -> {say, babytalk:say(Text, #{length_scale => maps:get(length_scale, Opts)})}
               end,
     case Started of
@@ -364,5 +384,10 @@ start_decoding(Pcm, St) ->
     end.
 
 notify(#st{opts = #{notify := To}}, Event) -> To ! {babytalk_listener, Event}.
+
+%% the volume a queued item plays at: a muted listener is silent (voice and chimes alike --
+%% the DAC's mute, via play volume 0)
+vol(_Vol, #st{muted = true}) -> 0;
+vol(Vol, _St) -> Vol.
 
 now_ms() -> erlang:monotonic_time(millisecond).

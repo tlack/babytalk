@@ -2,8 +2,10 @@
 // which codec chips at which I2C addresses, and how the speaker amp and the audio power rail
 // are switched. One firmware per chip (ESP32-S3, ESP32-P4) then serves every board built
 // from these parts; an app picks a preset and/or overrides fields from Erlang
-// (babytalk:audio_config/1). Not present with CONFIG_BABYTALK_BOARD_CUSTOM, where another
-// component implements board_audio.h itself.
+// (babytalk:audio_config/1). None of this is configured with CONFIG_BABYTALK_BOARD_CUSTOM
+// (another component implements board_audio.h itself); the BA_CTL_* kinds here are still
+// what the board-independent expander functions (babytalk:io_pin_set/4, io_pin_get/2,
+// io_status/2) are encoded in.
 //
 // Nothing touches a pin until the first listen/play or an audio_config call: a firmware
 // whose default preset doesn't match the board is harmless until then.
@@ -15,12 +17,14 @@
 extern "C" {
 #endif
 
-enum { BA_CODEC_NONE = 0, BA_CODEC_ES7210 = 1, BA_CODEC_ES8311 = 2 };
+enum { BA_CODEC_NONE = 0, BA_CODEC_ES7210 = 1, BA_CODEC_ES8311 = 2, BA_CODEC_ES8388 = 3 };
 // How a switch (the amp enable, the audio rail) is driven:
-//   GPIO      a pin of the chip                                    pin
-//   CH32V003  Waveshare's CH32V003 IO expander (write-only latch)  addr, pin 0..7
-//   PCA9555   PCA9555 / TCA9555 / XL9555 16-bit IO expander        addr, pin 0..15
-enum { BA_CTL_NONE = 0, BA_CTL_GPIO = 1, BA_CTL_CH32V003 = 2, BA_CTL_PCA9555 = 3 };
+//   GPIO         a pin of the chip                                 pin
+//   CH32V003     Waveshare's CH32V003 IO expander (write-only latch)  addr, pin 0..7
+//   PCA9555      PCA9555 / TCA9555 / XL9555 16-bit IO expander     addr, pin 0..15
+//   PI4IOE5V6408 Diodes PI4IOE5V6408 8-bit IO expander             addr, pin 0..7
+enum { BA_CTL_NONE = 0, BA_CTL_GPIO = 1, BA_CTL_CH32V003 = 2, BA_CTL_PCA9555 = 3,
+       BA_CTL_PI4IOE5V6408 = 4 };
 
 typedef struct {
     int8_t kind;        // BA_CTL_*
@@ -34,7 +38,7 @@ typedef struct {
     int32_t i2c_hz;
     int8_t i2s_port, mclk, bclk, ws, dout, din;  // -1: unused (dout without a speaker, din without a mic)
     int8_t mic, mic_addr, mic_gain, mic_slot;    // BA_CODEC_*; gain: the codec's own step, -1 = its default; slot 0 left, 1 right
-    int8_t spk, spk_addr;                        // BA_CODEC_ES8311 or NONE
+    int8_t spk, spk_addr;                        // BA_CODEC_ES8311 or BA_CODEC_ES8388, or NONE
     board_audio_ctl_t amp, power;                // amp: on only while playing; power: on from init
 } board_audio_config_t;
 

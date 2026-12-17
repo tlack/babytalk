@@ -46,8 +46,8 @@ choice BABYTALK_BOARD
         The board the built-in audio driver (board_audio.c) assumes until the app says
         otherwise. Pins, codecs and the amp switch are run-time settings:
         babytalk:audio_config/1 picks a preset or overrides any field, so one firmware per
-        chip serves every board built from BabyTalk's supported parts (ES7210, ES8311; amp
-        and rail on a GPIO or an IO expander). No pin is touched before the first
+        chip serves every board built from BabyTalk's supported parts (ES7210, ES8311, ES8388;
+        amp and rail on a GPIO or an IO expander). No pin is touched before the first
         listen/play or audio_config call. See atomvm/README.md, "Your board's pins".
 
 config BABYTALK_BOARD_WAVESHARE_S3_CAM
@@ -61,11 +61,17 @@ config BABYTALK_BOARD_LILYGO_T_LORA_PAGER
     bool "LilyGO T-LoRa Pager (ES8311 mic + speaker, NS4150B amp on an XL9555)"
     depends on IDF_TARGET_ESP32S3
 
+config BABYTALK_BOARD_M5STACK_TAB5
+    bool "M5Stack Tab5 (ES7210 mics, ES8388 speaker, NS4150B amp on a PI4IOE5V6408)"
+    depends on IDF_TARGET_ESP32P4
+
 config BABYTALK_BOARD_CUSTOM
     bool "Custom: another component implements board_audio.h"
     help
-        For audio chips the built-in driver doesn't know. board_audio.c compiles to nothing;
-        some other component in the firmware (your board's) must define every function in
-        board_audio.h, and babytalk:audio_config/1 returns {error, custom_board}. That
-        component can include board_audio.h by adding atomvm_babytalk to its REQUIRES.
+        For audio chips the built-in driver doesn't know. board_audio.c then compiles only its
+        board-independent part -- the I2C bus and the IO expanders, board_audio_pin_set/
+        pins_get/pin_get (babytalk:io_pin_set/4, io_pin_get/2, io_status/2) -- and some other
+        component in the firmware (your board's) must define every audio function in
+        board_audio.h; babytalk:audio_config/1 returns {error, custom_board}. That component
+        can include board_audio.h by adding atomvm_babytalk to its REQUIRES.
 endchoice
